@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=BattWatch
+Comment=Мониторинг и здоровье аккумулятора в трее
+Exec=/usr/bin/battwatch
+Icon=battery-good-symbolic
+Terminal=false
+Categories=Utility;System;
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=3

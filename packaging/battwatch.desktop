@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=BattWatch
+Comment=Мониторинг и здоровье аккумулятора в трее
+Exec=/usr/bin/battwatch
+Icon=battery-good-symbolic
+Terminal=false
+Categories=Utility;System;

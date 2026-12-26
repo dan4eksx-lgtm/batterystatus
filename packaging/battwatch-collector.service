@@ -1,0 +1,8 @@
+[Unit]
+Description=BattWatch battery data collector
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/battwatch-collector
+Nice=19
+IOSchedulingClass=idle

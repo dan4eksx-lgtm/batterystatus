@@ -1,161 +1,114 @@
 #!/usr/bin/env python3
 from __future__ import annotations
-
-import csv
-import hashlib
-import json
-import math
-import os
-import sys
-import threading
-import time
+import csv, fcntl, hashlib, json, math, os, signal, sys, threading, time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
-if str(HERE) not in sys.path:
-    sys.path.insert(0, str(HERE))
+if str(HERE) not in sys.path: sys.path.insert(0, str(HERE))
 
-import gi  # noqa: E402
-
+import gi
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
+gi.require_version("Gdk", "3.0")
+gi.require_version("Pango", "1.0")
+from gi.repository import Gtk, Gdk, GLib, Pango
+import cairo
+import collector, common
 
-import cairo  # noqa: E402
-
-import collector  # noqa: E402
-import common  # noqa: E402
-
-INDICATOR_LIB = None
 try:
     gi.require_version("AyatanaAppIndicator3", "0.1")
-    from gi.repository import AyatanaAppIndicator3 as AppIndicator  # type: ignore
-
-    INDICATOR_LIB = "ayatana"
+    from gi.repository import AyatanaAppIndicator3 as AppInd
 except Exception:
     try:
         gi.require_version("AppIndicator3", "0.1")
-        from gi.repository import AppIndicator3 as AppIndicator  # type: ignore
-
-        INDICATOR_LIB = "appindicator"
+        from gi.repository import AppIndicator3 as AppInd
     except Exception:
-        AppIndicator = None  # type: ignore
+        AppInd = None
 
-
-IOS_DARK = {
-    "bg": "#000000",
-    "card": "#1C1C1E",
-    "card2": "#2C2C2E",
-    "sep": "#38383A",
-    "fg": "#FFFFFF",
-    "muted": "#8E8E93",
-    "green": "#30D158",
-    "blue": "#0A84FF",
-    "orange": "#FF9F0A",
-    "red": "#FF453A",
-    "purple": "#BF5AF2",
-    "teal": "#64D2FF",
-    "seg_bg": "#1C1C1E",
-    "seg_active": "#3A3A3C",
-    "header": "#0E0E10",
-    "track": "#2C2C2E",
+DARK = {
+    "bg":"#000000", "card":"#1C1C1E", "card2":"#2C2C2E", "card_hi":"#232326",
+    "sep":"#2F2F32", "fg":"#FFFFFF", "fg2":"#D1D1D6", "muted":"#8E8E93",
+    "green":"#30D158", "blue":"#0A84FF", "cyan":"#64D2FF", "indigo":"#5E5CE6",
+    "orange":"#FF9F0A", "red":"#FF453A", "purple":"#BF5AF2", "yellow":"#FFD60A",
+    "seg":"#1C1C1E", "seg_a":"#3A3A3C", "hdr":"#0A0A0C", "trk":"#2C2C2E",
+    "idle_bar":"#48484A",
 }
-
-IOS_LIGHT = {
-    "bg": "#F2F2F7",
-    "card": "#FFFFFF",
-    "card2": "#E5E5EA",
-    "sep": "#D1D1D6",
-    "fg": "#000000",
-    "muted": "#6E6E73",
-    "green": "#34C759",
-    "blue": "#007AFF",
-    "orange": "#FF9500",
-    "red": "#FF3B30",
-    "purple": "#AF52DE",
-    "teal": "#32ADE6",
-    "seg_bg": "#E5E5EA",
-    "seg_active": "#FFFFFF",
-    "header": "#F2F2F7",
-    "track": "#E5E5EA",
+LIGHT = {
+    "bg":"#F2F2F7", "card":"#FFFFFF", "card2":"#EFEFF4", "card_hi":"#F7F7FA",
+    "sep":"#E5E5EA", "fg":"#111111", "fg2":"#3C3C43", "muted":"#6E6E73",
+    "green":"#34C759", "blue":"#007AFF", "cyan":"#32ADE6", "indigo":"#5856D6",
+    "orange":"#FF9500", "red":"#FF3B30", "purple":"#AF52DE", "yellow":"#D4A100",
+    "seg":"#E5E5EA", "seg_a":"#FFFFFF", "hdr":"#F2F2F7", "trk":"#E5E5EA",
+    "idle_bar":"#AEAEB2",
 }
-
-BADGE_PALETTE = [
-    ("#0A84FF", "#0055D4"),
-    ("#30D158", "#1E9E40"),
-    ("#FF9F0A", "#E06D00"),
-    ("#FF453A", "#C92A2A"),
-    ("#BF5AF2", "#7E22CE"),
-    ("#64D2FF", "#0088CC"),
-    ("#FF375F", "#BE123C"),
-    ("#5E5CE6", "#3730A3"),
+BADGES = [
+    ("#0A84FF","#0055D4"),("#30D158","#1E9E40"),("#FF9F0A","#E06D00"),
+    ("#FF453A","#C92A2A"),("#BF5AF2","#7E22CE"),("#64D2FF","#0088CC"),
 ]
 
+def rgb(c: str) -> tuple[float, float, float]:
+    h = c.lstrip("#")
+    return (int(h[0:2],16)/255.0, int(h[2:4],16)/255.0, int(h[4:6],16)/255.0)
 
-def hex_rgb(color: str) -> tuple[float, float, float]:
-    c = color.lstrip("#")
-    return (int(c[0:2], 16) / 255.0, int(c[2:4], 16) / 255.0, int(c[4:6], 16) / 255.0)
-
-
-def rounded_rect(cr: cairo.Context, x: float, y: float, w: float, h: float, r: float) -> None:
-    if w <= 0 or h <= 0:
-        return
-    r = max(0.0, min(r, w / 2.0, h / 2.0))
+def rrect(cr: cairo.Context, x: float, y: float, w: float, h: float, r: float) -> None:
+    if w <= 0 or h <= 0: return
+    r = max(0.0, min(r, w/2.0, h/2.0))
     cr.new_sub_path()
-    cr.arc(x + w - r, y + r, r, -math.pi / 2.0, 0.0)
-    cr.arc(x + w - r, y + h - r, r, 0.0, math.pi / 2.0)
-    cr.arc(x + r, y + h - r, r, math.pi / 2.0, math.pi)
-    cr.arc(x + r, y + r, r, math.pi, 3.0 * math.pi / 2.0)
+    cr.arc(x+w-r, y+r, r, -math.pi/2, 0); cr.arc(x+w-r, y+h-r, r, 0, math.pi/2)
+    cr.arc(x+r, y+h-r, r, math.pi/2, math.pi); cr.arc(x+r, y+r, r, math.pi, 1.5*math.pi)
     cr.close_path()
 
-
-def build_css(p: dict[str, str]) -> bytes:
-    css = f"""
+def make_css(p: dict[str, str]) -> bytes:
+    return f"""
     window, .bw-root {{
         background-color: {p['bg']};
         color: {p['fg']};
-        font-family: "SF Pro Display", "SF Pro Text", "Inter", "Ubuntu Sans", "Ubuntu", sans-serif;
+        font-family: "SF Pro Display", "Inter", "Ubuntu Sans", "Ubuntu", sans-serif;
     }}
-    headerbar.bw-header {{
-        background-color: {p['header']};
+    headerbar.bw-hdr {{
+        background-color: {p['hdr']};
         background-image: none;
         border-bottom: 1px solid {p['sep']};
         box-shadow: none;
         color: {p['fg']};
-        padding: 4px 10px;
-    }}
-    headerbar.bw-header .title {{
-        color: {p['fg']};
-        font-weight: 700;
-        font-size: 15px;
-    }}
-    headerbar.bw-header .subtitle {{
-        color: {p['muted']};
-        font-size: 11px;
+        padding: 5px 12px;
     }}
     .ios-card {{
         background-color: {p['card']};
-        border-radius: 16px;
+        border-radius: 18px;
         border: 1px solid {p['sep']};
-        padding: 14px 16px;
+        padding: 15px 17px;
+    }}
+    .ios-subcard {{
+        background-color: {p['card2']};
+        border-radius: 14px;
+        padding: 11px 13px;
+    }}
+    .ios-pill {{
+        background-color: {p['card2']};
+        border-radius: 12px;
+        padding: 8px 10px;
     }}
     .ios-row {{
-        padding: 9px 2px;
+        padding: 8px 2px;
         border-bottom: 1px solid {p['sep']};
     }}
     .ios-row-last {{
-        padding: 9px 2px;
-        border-bottom: none;
+        padding: 8px 2px;
+    }}
+    .ios-vsep {{
+        background-color: {p['sep']};
+        min-width: 1px;
     }}
     .ios-seg-box {{
-        background-color: {p['seg_bg']};
+        background-color: {p['seg']};
         border-radius: 11px;
         padding: 3px;
         border: 1px solid {p['sep']};
     }}
     button.ios-seg {{
-        background-color: transparent;
+        background: transparent;
         background-image: none;
         border: none;
         box-shadow: none;
@@ -163,1595 +116,1064 @@ def build_css(p: dict[str, str]) -> bytes:
         color: {p['muted']};
         font-weight: 600;
         font-size: 13px;
-        padding: 5px 14px;
+        padding: 5px 13px;
         min-height: 22px;
-    }}
-    button.ios-seg:hover {{
-        color: {p['fg']};
     }}
     button.ios-seg.active {{
-        background-color: {p['seg_active']};
+        background-color: {p['seg_a']};
         color: {p['fg']};
-        box-shadow: 0 1px 3px rgba(0,0,0,0.28);
     }}
-    button.ios-icon-btn {{
+    button.ios-btn {{
         background-color: {p['card2']};
-        background-image: none;
-        border: none;
-        box-shadow: none;
-        border-radius: 9px;
-        color: {p['fg']};
-        padding: 5px 10px;
-        font-size: 12px;
-        font-weight: 600;
-        min-height: 22px;
-    }}
-    button.ios-icon-btn:hover {{
-        background-color: {p['blue']};
-        color: #FFFFFF;
-    }}
-    button.ios-app-btn {{
-        background-color: transparent;
         background-image: none;
         border: none;
         box-shadow: none;
         border-radius: 10px;
+        color: {p['fg']};
+        padding: 5px 11px;
+        font-size: 12px;
+        font-weight: 600;
+        min-height: 22px;
+    }}
+    button.ios-btn:hover {{
+        background-color: {p['blue']};
+        color: #FFFFFF;
+    }}
+    button.ios-lp-on {{
+        background-color: {p['yellow']};
+        color: #000000;
+    }}
+    button.ios-kill {{
+        background-color: {p['red']};
+        background-image: none;
+        border: none;
+        border-radius: 10px;
+        color: #FFFFFF;
+        font-weight: 700;
+        padding: 7px 14px;
+    }}
+    button.ios-app {{
+        background: transparent;
+        background-image: none;
+        border: none;
+        box-shadow: none;
+        border-radius: 12px;
         padding: 7px 6px;
         color: {p['fg']};
     }}
-    button.ios-app-btn:hover {{
+    button.ios-app:hover {{
         background-color: {p['card2']};
     }}
-    .ios-pill {{
-        background-color: {p['card2']};
-        border-radius: 12px;
-        padding: 8px 12px;
-    }}
-    .hero-pct {{
-        font-size: 46px;
-        font-weight: 700;
-        color: {p['fg']};
-    }}
-    .section-title {{
-        font-size: 12px;
-        font-weight: 700;
-        color: {p['muted']};
-        letter-spacing: 0.4px;
-    }}
-    .card-title {{
-        font-size: 15px;
-        font-weight: 700;
-        color: {p['fg']};
-    }}
-    .muted {{
-        color: {p['muted']};
-        font-size: 12px;
-    }}
-    .val-big {{
-        font-size: 16px;
-        font-weight: 700;
-        color: {p['fg']};
-    }}
-    .val-green {{ color: {p['green']}; font-weight: 700; }}
-    .val-blue {{ color: {p['blue']}; font-weight: 700; }}
-    .val-orange {{ color: {p['orange']}; font-weight: 700; }}
-    .val-red {{ color: {p['red']}; font-weight: 700; }}
-    .health-pct {{
-        font-size: 38px;
-        font-weight: 700;
-    }}
-    scrollbar slider {{
-        background-color: {p['sep']};
-        border-radius: 4px;
-        min-width: 6px;
-    }}
-    """
-    return css.encode("utf-8")
+    .hero-pct {{ font-size: 46px; font-weight: 700; color: {p['fg']}; }}
+    .hero-eta {{ font-size: 30px; font-weight: 700; color: {p['fg']}; }}
+    .tile-big {{ font-size: 23px; font-weight: 700; color: {p['fg']}; }}
+    .tile-blue {{ font-size: 23px; font-weight: 700; color: {p['blue']}; }}
+    .tile-green {{ font-size: 22px; font-weight: 700; color: {p['green']}; }}
+    .tile-orange {{ font-size: 22px; font-weight: 700; color: {p['orange']}; }}
+    .sec {{ font-size: 11px; font-weight: 700; color: {p['muted']}; }}
+    .sec-blue {{ font-size: 11px; font-weight: 700; color: {p['blue']}; }}
+    .ctitle {{ font-size: 15px; font-weight: 700; color: {p['fg']}; }}
+    .muted {{ font-size: 12px; color: {p['muted']}; }}
+    .fg2 {{ font-size: 12.5px; color: {p['fg2']}; }}
+    .vbig {{ font-size: 14.5px; font-weight: 700; color: {p['fg']}; }}
+    .vg {{ color: {p['green']}; font-weight: 700; }}
+    .vb {{ color: {p['blue']}; font-weight: 700; }}
+    .vo {{ color: {p['orange']}; font-weight: 700; }}
+    .vr {{ color: {p['red']}; font-weight: 700; }}
+    .chip-g {{ background-color: {p['card2']}; border-radius: 99px; padding: 3px 9px; font-size: 11px; font-weight: 700; color: {p['green']}; }}
+    .chip-o {{ background-color: {p['card2']}; border-radius: 99px; padding: 3px 9px; font-size: 11px; font-weight: 700; color: {p['orange']}; }}
+    .chip-b {{ background-color: {p['card2']}; border-radius: 99px; padding: 3px 9px; font-size: 11px; font-weight: 700; color: {p['blue']}; }}
+    """.encode("utf-8")
 
+class BatPill(Gtk.DrawingArea):
+    def __init__(self, app: "BattWatch") -> None:
+        super().__init__(); self.app = app; self.pct = 0.0; self.st = "Unknown"
+        self.set_size_request(100, 50); self.connect("draw", self.on_draw)
+    def set_st(self, pct: float, st: str) -> None:
+        self.pct, self.st = max(0.0, min(100.0, pct)), st; self.queue_draw()
+    def on_draw(self, _w: Gtk.Widget, cr: cairo.Context) -> bool:
+        p = self.app.pal(); w, h = self.get_allocated_width(), self.get_allocated_height()
+        bw, bh = min(84.0, w-14), min(42.0, h-8)
+        bx, by = (w-bw-6)/2, (h-bh)/2
+        cr.set_source_rgba(*rgb(p["muted"]), 0.65); cr.set_line_width(2.4)
+        rrect(cr, bx, by, bw, bh, 11); cr.stroke()
+        rrect(cr, bx+bw+2.5, by+bh*0.31, 4.5, bh*0.38, 2.2); cr.fill()
+        fw = (bw-9) * (self.pct/100.0)
+        fc = p["green"] if (self.st == "Charging" or self.pct > 35) else (p["red"] if self.pct <= 20 else p["orange"])
+        if fw > 2.0:
+            cr.set_source_rgb(*rgb(fc)); rrect(cr, bx+4.5, by+4.5, fw, bh-9, 6.5); cr.fill()
+            cr.set_source_rgba(1, 1, 1, 0.16); rrect(cr, bx+4.5, by+4.5, fw, (bh-9)*0.42, 4); cr.fill()
+        if self.st == "Charging":
+            cx, cy = bx+bw/2, by+bh/2; cr.set_source_rgba(1, 1, 1, 0.96)
+            cr.move_to(cx+2.5,cy-11); cr.line_to(cx-6.5,cy+1); cr.line_to(cx-0.5,cy+1)
+            cr.line_to(cx-2.5,cy+11); cr.line_to(cx+6.5,cy-1); cr.line_to(cx+0.5,cy-1); cr.close_path(); cr.fill()
+        return False
 
-class BatteryPillWidget(Gtk.DrawingArea):
-    def __init__(self, app_ref: "BattWatchApp") -> None:
-        super().__init__()
-        self.app_ref = app_ref
-        self.set_size_request(96, 48)
-        self.percent = 0.0
-        self.status = "Unknown"
-        self.connect("draw", self.on_draw)
-
-    def update_state(self, percent: float, status: str) -> None:
-        self.percent = max(0.0, min(100.0, percent))
-        self.status = status
-        self.queue_draw()
-
-    def on_draw(self, _widget: Gtk.Widget, cr: cairo.Context) -> bool:
-        p = self.app_ref.palette()
-        w = self.get_allocated_width()
-        h = self.get_allocated_height()
-        bw, bh = min(82.0, w - 12.0), min(40.0, h - 8.0)
-        bx = (w - bw - 6.0) / 2.0
-        by = (h - bh) / 2.0
-
-        # Outer shell
-        cr.set_source_rgba(*hex_rgb(p["muted"]), 0.65)
-        cr.set_line_width(2.2)
-        rounded_rect(cr, bx, by, bw, bh, 9.0)
-        cr.stroke()
-
-        # Terminal nub
-        nub_w, nub_h = 4.2, bh * 0.36
-        cr.set_source_rgba(*hex_rgb(p["muted"]), 0.65)
-        rounded_rect(cr, bx + bw + 2.5, by + (bh - nub_h) / 2.0, nub_w, nub_h, 2.0)
-        cr.fill()
-
-        # Fill
-        pad = 4.0
-        fw = max(0.0, (bw - pad * 2.0) * (self.percent / 100.0))
-        fh = bh - pad * 2.0
-        if self.status == "Charging":
-            fc = p["green"]
-        elif self.percent <= 20:
-            fc = p["red"]
-        elif self.percent <= 35:
-            fc = p["orange"]
+class HealthRing(Gtk.DrawingArea):
+    def __init__(self, app: "BattWatch") -> None:
+        super().__init__(); self.app = app; self.pct: float | None = None
+        self.set_size_request(116, 116); self.connect("draw", self.on_draw)
+    def set_pct(self, pct: float | None) -> None:
+        self.pct = pct; self.queue_draw()
+    def on_draw(self, _w: Gtk.Widget, cr: cairo.Context) -> bool:
+        p = self.app.pal(); w, h = self.get_allocated_width(), self.get_allocated_height()
+        cx, cy, rad = w/2.0, h/2.0, min(w, h)/2.0 - 11.0
+        cr.set_line_width(10.0); cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_source_rgb(*rgb(p["trk"])); cr.arc(cx, cy, rad, 0, 2*math.pi); cr.stroke()
+        if self.pct is not None:
+            v = max(0.0, min(100.0, self.pct))
+            col = p["green"] if v >= 85 else (p["orange"] if v >= 70 else p["red"])
+            cr.set_source_rgb(*rgb(col))
+            cr.arc(cx, cy, rad, -math.pi/2, -math.pi/2 + 2*math.pi*(v/100.0)); cr.stroke()
+            txt = f"{v:.0f}%"
         else:
-            fc = p["green"]
-        if fw > 1.5:
-            cr.set_source_rgb(*hex_rgb(fc))
-            rounded_rect(cr, bx + pad, by + pad, fw, fh, 5.5)
-            cr.fill()
-
-        # Charging bolt overlay
-        if self.status == "Charging":
-            cx, cy = bx + bw / 2.0, by + bh / 2.0
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.95)
-            cr.move_to(cx + 2.0, cy - 11.0)
-            cr.line_to(cx - 6.0, cy + 1.0)
-            cr.line_to(cx - 0.5, cy + 1.0)
-            cr.line_to(cx - 2.0, cy + 11.0)
-            cr.line_to(cx + 6.0, cy - 1.0)
-            cr.line_to(cx + 0.5, cy - 1.0)
-            cr.close_path()
-            cr.fill()
-        return False
-
-
-class AppBadgeWidget(Gtk.DrawingArea):
-    def __init__(self, app_name: str, icon_name: str, size: int = 34) -> None:
-        super().__init__()
-        self.app_name = app_name
-        self.icon_name = icon_name
-        self.size = size
-        self.set_size_request(size, size)
-        self.set_valign(Gtk.Align.CENTER)
-        self.pixbuf = self._load_icon(icon_name, size - 4)
-        self.connect("draw", self.on_draw)
-
-    @staticmethod
-    def _load_icon(icon_name: str, px: int):
-        try:
-            theme = Gtk.IconTheme.get_default()
-            if theme and icon_name and theme.has_icon(icon_name):
-                return theme.load_icon(icon_name, px, Gtk.IconLookupFlags.FORCE_SIZE)
-        except Exception:
-            pass
-        return None
-
-    def on_draw(self, _w: Gtk.Widget, cr: cairo.Context) -> bool:
-        s = float(self.size)
-        if self.pixbuf is not None:
-            rounded_rect(cr, 0, 0, s, s, 8.5)
-            cr.clip()
-            ox = (s - self.pixbuf.get_width()) / 2.0
-            oy = (s - self.pixbuf.get_height()) / 2.0
-            Gdk.cairo_set_source_pixbuf(cr, self.pixbuf, ox, oy)
-            cr.paint()
-            return False
-
-        h_idx = int(hashlib.md5(self.app_name.encode("utf-8")).hexdigest()[:6], 16) % len(BADGE_PALETTE)
-        c1, c2 = BADGE_PALETTE[h_idx]
-        grad = cairo.LinearGradient(0, 0, 0, s)
-        grad.add_color_stop_rgb(0.0, *hex_rgb(c1))
-        grad.add_color_stop_rgb(1.0, *hex_rgb(c2))
-        cr.set_source(grad)
-        rounded_rect(cr, 0, 0, s, s, 8.5)
-        cr.fill()
-
-        letters = "".join(w[0] for w in self.app_name.split()[:2] if w).upper() or self.app_name[:1].upper()
-        cr.set_source_rgb(1.0, 1.0, 1.0)
+            txt = "—"
+        cr.set_source_rgb(*rgb(p["fg"]))
         cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-        cr.set_font_size(12.5 if len(letters) > 1 else 14.5)
-        ext = cr.text_extents(letters)
-        cr.move_to((s - ext.width) / 2.0 - ext.x_bearing, (s - ext.height) / 2.0 - ext.y_bearing)
-        cr.show_text(letters)
+        cr.set_font_size(24); e = cr.text_extents(txt)
+        cr.move_to(cx - e.width/2 - e.x_bearing, cy - e.height/2 - e.y_bearing - 5); cr.show_text(txt)
+        sub = "ёмкость"
+        cr.set_source_rgb(*rgb(p["muted"])); cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+        cr.set_font_size(10.5); e2 = cr.text_extents(sub)
+        cr.move_to(cx - e2.width/2 - e2.x_bearing, cy + 16); cr.show_text(sub)
         return False
 
-
-class RoundedBarWidget(Gtk.DrawingArea):
-    def __init__(self, app_ref: "BattWatchApp", ratio: float, color_key: str) -> None:
-        super().__init__()
-        self.app_ref = app_ref
-        self.ratio = max(0.0, min(1.0, ratio))
-        self.color_key = color_key
-        self.set_size_request(120, 7)
-        self.set_hexpand(True)
-        self.connect("draw", self.on_draw)
-
-    def on_draw(self, _w: Gtk.Widget, cr: cairo.Context) -> bool:
-        p = self.app_ref.palette()
-        w = self.get_allocated_width()
-        h = self.get_allocated_height()
-        cr.set_source_rgb(*hex_rgb(p["track"]))
-        rounded_rect(cr, 0, 0, w, h, h / 2.0)
-        cr.fill()
-        fw = w * self.ratio
-        if fw > 0.5:
-            cr.set_source_rgb(*hex_rgb(p.get(self.color_key, p["green"])))
-            rounded_rect(cr, 0, 0, max(fw, h), h, h / 2.0)
-            cr.fill()
-        return False
-
-
-class BatteryChartWidget(Gtk.DrawingArea):
-    """iOS Settings -> Battery Level graph (0-100% + green charging bar underneath + hover tooltip)."""
-
-    def __init__(self, app_ref: "BattWatchApp") -> None:
-        super().__init__()
-        self.app_ref = app_ref
-        self.points: list[dict[str, Any]] = []
-        self.range_key = "24h"
-        self.hover_x: float | None = None
-        self.set_size_request(-1, 152)
-        self.set_hexpand(True)
-        self.add_events(Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
-        self.connect("draw", self.on_draw)
-        self.connect("motion-notify-event", self._on_motion)
-        self.connect("leave-notify-event", self._on_leave)
-
-    def set_data(self, points: list[dict[str, Any]], range_key: str) -> None:
-        self.points = points
-        self.range_key = range_key
-        self.queue_draw()
-
-    def _on_motion(self, _w: Gtk.Widget, ev: Gdk.EventMotion) -> bool:
-        self.hover_x = ev.x
-        self.queue_draw()
-        return False
-
-    def _on_leave(self, _w: Gtk.Widget, _ev: Gdk.EventCrossing) -> bool:
-        self.hover_x = None
-        self.queue_draw()
-        return False
-
-    def on_draw(self, _w: Gtk.Widget, cr: cairo.Context) -> bool:
-        p = self.app_ref.palette()
-        w = self.get_allocated_width()
-        h = self.get_allocated_height()
-        pad_l, pad_r, pad_t, pad_b = 10.0, 38.0, 12.0, 26.0
-        cw = max(10.0, w - pad_l - pad_r)
-        ch = max(10.0, h - pad_t - pad_b)
-
-        cr.set_line_cap(cairo.LINE_CAP_ROUND)
-        cr.set_line_join(cairo.LINE_JOIN_ROUND)
-        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
-        cr.set_font_size(10.0)
-
-        # Horizontal dashed grid
-        for pct in (0, 50, 100):
-            yy = pad_t + ch * (1.0 - pct / 100.0)
-            cr.set_source_rgba(*hex_rgb(p["sep"]), 0.75)
-            cr.set_line_width(1.0)
-            cr.set_dash([3.0, 4.0] if pct == 50 else [])
-            cr.move_to(pad_l, yy)
-            cr.line_to(pad_l + cw, yy)
-            cr.stroke()
-            cr.set_dash([])
-            cr.set_source_rgb(*hex_rgb(p["muted"]))
-            cr.move_to(pad_l + cw + 6.0, yy + 3.5)
-            cr.show_text(f"{pct}%")
-
-        if len(self.points) < 2:
-            cr.set_source_rgb(*hex_rgb(p["muted"]))
-            cr.set_font_size(12.0)
-            msg = "Накапливаю точки истории… (обновляется каждую минуту)"
-            ext = cr.text_extents(msg)
-            cr.move_to(pad_l + (cw - ext.width) / 2.0, pad_t + ch / 2.0)
-            cr.show_text(msg)
-            return False
-
-        ts_min = self.points[0]["ts"]
-        ts_max = max(self.points[-1]["ts"], ts_min + 60)
-
-        def x_of(ts: float) -> float:
-            return pad_l + cw * ((ts - ts_min) / (ts_max - ts_min))
-
-        def y_of(pct: float) -> float:
-            return pad_t + ch * (1.0 - max(0.0, min(100.0, pct)) / 100.0)
-
-        # Charging band strip along bottom
-        strip_y = pad_t + ch + 3.0
-        for i in range(len(self.points) - 1):
-            pt = self.points[i]
-            if pt.get("charging"):
-                x1 = x_of(pt["ts"])
-                x2 = x_of(self.points[i + 1]["ts"])
-                cr.set_source_rgba(*hex_rgb(p["green"]), 0.55)
-                cr.rectangle(x1, strip_y, max(1.5, x2 - x1), 3.0)
-                cr.fill()
-
-        # Area fill
-        grad = cairo.LinearGradient(0, pad_t, 0, pad_t + ch)
-        gr, gg, gb = hex_rgb(p["green"])
-        grad.add_color_stop_rgba(0.0, gr, gg, gb, 0.40)
-        grad.add_color_stop_rgba(1.0, gr, gg, gb, 0.03)
-
-        cr.move_to(x_of(self.points[0]["ts"]), pad_t + ch)
-        for pt in self.points:
-            cr.line_to(x_of(pt["ts"]), y_of(pt["percent"]))
-        cr.line_to(x_of(self.points[-1]["ts"]), pad_t + ch)
-        cr.close_path()
-        cr.set_source(grad)
-        cr.fill()
-
-        # Stroke line
-        cr.set_source_rgb(gr, gg, gb)
-        cr.set_line_width(2.2)
-        cr.move_to(x_of(self.points[0]["ts"]), y_of(self.points[0]["percent"]))
-        for pt in self.points[1:]:
-            cr.line_to(x_of(pt["ts"]), y_of(pt["percent"]))
-        cr.stroke()
-
-        # X axis labels
-        cr.set_font_size(10.0)
-        cr.set_source_rgb(*hex_rgb(p["muted"]))
-        fmt = "%H:%M" if self.range_key == "24h" else "%d.%m"
-        ticks = 5
-        for i in range(ticks):
-            frac = i / (ticks - 1)
-            t_val = ts_min + frac * (ts_max - ts_min)
-            label = datetime.fromtimestamp(t_val).strftime(fmt)
-            ext = cr.text_extents(label)
-            tx = pad_l + frac * cw - ext.width / 2.0
-            tx = max(pad_l, min(pad_l + cw - ext.width, tx))
-            cr.move_to(tx, h - 6.0)
-            cr.show_text(label)
-
-        # Hover tooltip
-        if self.hover_x is not None and pad_l <= self.hover_x <= pad_l + cw:
-            nearest = min(self.points, key=lambda pt: abs(x_of(pt["ts"]) - self.hover_x))
-            nx, ny = x_of(nearest["ts"]), y_of(nearest["percent"])
-            cr.set_source_rgba(*hex_rgb(p["muted"]), 0.55)
-            cr.set_line_width(1.0)
-            cr.move_to(nx, pad_t)
-            cr.line_to(nx, pad_t + ch)
-            cr.stroke()
-
-            cr.set_source_rgb(gr, gg, gb)
-            cr.arc(nx, ny, 4.5, 0, 2 * math.pi)
-            cr.fill()
-            cr.set_source_rgb(1, 1, 1)
-            cr.arc(nx, ny, 2.0, 0, 2 * math.pi)
-            cr.fill()
-
-            st = "⚡" if nearest.get("charging") else ""
-            t_fmt = datetime.fromtimestamp(nearest["ts"]).strftime("%d.%m %H:%M")
-            text = f"{t_fmt}  •  {nearest['percent']:.0f}% {st}  •  {nearest.get('power_w', 0.0):.1f} Вт"
-            cr.set_font_size(10.5)
-            ext = cr.text_extents(text)
-            tw, th = ext.width + 14.0, 22.0
-            tx = nx + 10.0 if nx + 10.0 + tw < w - 4 else nx - tw - 10.0
-            ty = max(4.0, min(pad_t + ch - th, ny - th / 2.0))
-            cr.set_source_rgba(*hex_rgb(p["card2"]), 0.96)
-            rounded_rect(cr, tx, ty, tw, th, 7.0)
-            cr.fill()
-            cr.set_source_rgba(*hex_rgb(p["sep"]), 0.9)
-            cr.set_line_width(1.0)
-            rounded_rect(cr, tx, ty, tw, th, 7.0)
-            cr.stroke()
-            cr.set_source_rgb(*hex_rgb(p["fg"]))
-            cr.move_to(tx + 7.0, ty + 14.5)
-            cr.show_text(text)
-        return False
-
-
-class PowerBarsWidget(Gtk.DrawingArea):
-    """iOS-style blue vertical activity/power bars."""
-
-    def __init__(self, app_ref: "BattWatchApp") -> None:
-        super().__init__()
-        self.app_ref = app_ref
-        self.buckets: list[dict[str, Any]] = []
-        self.range_key = "24h"
-        self.hover_x: float | None = None
-        self.set_size_request(-1, 108)
-        self.set_hexpand(True)
-        self.add_events(Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
-        self.connect("draw", self.on_draw)
-        self.connect("motion-notify-event", self._on_motion)
-        self.connect("leave-notify-event", self._on_leave)
-
-    def set_data(self, buckets: list[dict[str, Any]], range_key: str) -> None:
-        self.buckets = buckets
-        self.range_key = range_key
-        self.queue_draw()
-
-    def _on_motion(self, _w: Gtk.Widget, ev: Gdk.EventMotion) -> bool:
-        self.hover_x = ev.x
-        self.queue_draw()
-        return False
-
-    def _on_leave(self, _w: Gtk.Widget, _ev: Gdk.EventCrossing) -> bool:
-        self.hover_x = None
-        self.queue_draw()
-        return False
-
-    def on_draw(self, _w: Gtk.Widget, cr: cairo.Context) -> bool:
-        p = self.app_ref.palette()
-        w = self.get_allocated_width()
-        h = self.get_allocated_height()
-        pad_l, pad_r, pad_t, pad_b = 10.0, 38.0, 10.0, 22.0
-        cw = max(10.0, w - pad_l - pad_r)
-        ch = max(10.0, h - pad_t - pad_b)
-
-        max_w = max([b["avg_w"] for b in self.buckets], default=0.0)
-        max_w = max(10.0, math.ceil(max_w / 10.0) * 10.0)
-
-        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
-        cr.set_font_size(9.5)
-        for frac, val in ((0.0, 0), (1.0, int(max_w))):
-            yy = pad_t + ch * (1.0 - frac)
-            cr.set_source_rgba(*hex_rgb(p["sep"]), 0.7)
-            cr.set_line_width(1.0)
-            cr.move_to(pad_l, yy)
-            cr.line_to(pad_l + cw, yy)
-            cr.stroke()
-            cr.set_source_rgb(*hex_rgb(p["muted"]))
-            cr.move_to(pad_l + cw + 5.0, yy + 3.0)
-            cr.show_text(f"{val}W")
-
-        n = len(self.buckets)
-        if n == 0:
-            return False
-        step = cw / n
-        bar_w = max(2.0, step * 0.62)
-        br, bg, bb = hex_rgb(p["blue"])
-        hovered_idx: int | None = None
-
-        for i, b in enumerate(self.buckets):
-            bx = pad_l + i * step + (step - bar_w) / 2.0
-            bh = (b["avg_w"] / max_w) * ch if max_w > 0 else 0.0
-            by = pad_t + ch - bh
-            is_h = self.hover_x is not None and pad_l + i * step <= self.hover_x < pad_l + (i + 1) * step
-            if is_h:
-                hovered_idx = i
-            if bh > 0.6:
-                cr.set_source_rgba(br, bg, bb, 1.0 if is_h else (0.85 if b["has_data"] else 0.25))
-                rounded_rect(cr, bx, by, bar_w, max(bh, 2.5), min(3.5, bar_w / 2.0))
-                cr.fill()
-            else:
-                cr.set_source_rgba(*hex_rgb(p["track"]), 0.7)
-                rounded_rect(cr, bx, pad_t + ch - 2.0, bar_w, 2.0, 1.0)
-                cr.fill()
-
-        # Labels
-        cr.set_source_rgb(*hex_rgb(p["muted"]))
-        stride = max(1, n // 6)
-        for i in range(0, n, stride):
-            lbl = self.buckets[i]["label"]
-            ext = cr.text_extents(lbl)
-            lx = pad_l + i * step + step / 2.0 - ext.width / 2.0
-            lx = max(pad_l, min(pad_l + cw - ext.width, lx))
-            cr.move_to(lx, h - 5.0)
-            cr.show_text(lbl)
-
-        if hovered_idx is not None:
-            b = self.buckets[hovered_idx]
-            text = f"{b['label']}  •  {b['avg_w']:.1f} Вт (ср.)"
-            cr.set_font_size(10.0)
-            ext = cr.text_extents(text)
-            tw, th = ext.width + 12.0, 20.0
-            nx = pad_l + hovered_idx * step + step / 2.0
-            tx = max(4.0, min(w - tw - 4.0, nx - tw / 2.0))
-            cr.set_source_rgba(*hex_rgb(p["card2"]), 0.96)
-            rounded_rect(cr, tx, 2.0, tw, th, 6.0)
-            cr.fill()
-            cr.set_source_rgb(*hex_rgb(p["fg"]))
-            cr.move_to(tx + 6.0, 15.5)
-            cr.show_text(text)
-        return False
-
-
-class HealthTrendWidget(Gtk.DrawingArea):
-    def __init__(self, app_ref: "BattWatchApp") -> None:
-        super().__init__()
-        self.app_ref = app_ref
-        self.rows: list[dict[str, Any]] = []
-        self.set_size_request(-1, 118)
-        self.set_hexpand(True)
-        self.connect("draw", self.on_draw)
-
-    def set_data(self, rows: list[dict[str, Any]]) -> None:
-        self.rows = rows
-        self.queue_draw()
-
-    def on_draw(self, _w: Gtk.Widget, cr: cairo.Context) -> bool:
-        p = self.app_ref.palette()
-        w = self.get_allocated_width()
-        h = self.get_allocated_height()
-        pad_l, pad_r, pad_t, pad_b = 12.0, 42.0, 12.0, 22.0
-        cw = max(10.0, w - pad_l - pad_r)
-        ch = max(10.0, h - pad_t - pad_b)
-
-        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
-        cr.set_font_size(9.5)
-
-        if len(self.rows) < 2:
-            cr.set_source_rgb(*hex_rgb(p["muted"]))
-            msg = "Тренд деградации появится после нескольких дней замеров"
-            ext = cr.text_extents(msg)
-            cr.move_to(max(pad_l, (w - ext.width) / 2.0), h / 2.0)
-            cr.show_text(msg)
-            return False
-
-        vals = [r["health_pct"] for r in self.rows]
-        lo = max(0.0, math.floor((min(vals) - 2.0) / 5.0) * 5.0)
-        hi = min(105.0, math.ceil((max(vals) + 2.0) / 5.0) * 5.0)
-        if hi - lo < 5.0:
-            hi = lo + 5.0
-
-        for val in (lo, (lo + hi) / 2.0, hi):
-            yy = pad_t + ch * (1.0 - (val - lo) / (hi - lo))
-            cr.set_source_rgba(*hex_rgb(p["sep"]), 0.7)
-            cr.move_to(pad_l, yy)
-            cr.line_to(pad_l + cw, yy)
-            cr.stroke()
-            cr.set_source_rgb(*hex_rgb(p["muted"]))
-            cr.move_to(pad_l + cw + 5.0, yy + 3.0)
-            cr.show_text(f"{val:.0f}%")
-
-        cr.set_source_rgb(*hex_rgb(p["orange"]))
-        cr.set_line_width(2.2)
-        n = len(self.rows)
-        for i, r in enumerate(self.rows):
-            xx = pad_l + (i / (n - 1)) * cw
-            yy = pad_t + ch * (1.0 - (r["health_pct"] - lo) / (hi - lo))
-            if i == 0:
-                cr.move_to(xx, yy)
-            else:
-                cr.line_to(xx, yy)
-        cr.stroke()
-
-        for i in (0, n - 1):
-            xx = pad_l + (i / (n - 1)) * cw
-            lbl = self.rows[i]["day"][5:]
-            ext = cr.text_extents(lbl)
-            cr.set_source_rgb(*hex_rgb(p["muted"]))
-            cr.move_to(max(pad_l, min(pad_l + cw - ext.width, xx - ext.width / 2.0)), h - 5.0)
-            cr.show_text(lbl)
-        return False
-
-
-class BattWatchApp(Gtk.Window):
-    def __init__(self) -> None:
-        super().__init__(title=common.APP_NAME)
-        self.settings = common.load_settings()
-        self.laptop_model = common.get_laptop_model()
-        self.theme_name: str = self.settings.get("theme", "dark")
-        self.range_key: str = self.settings.get("range_key", "24h")
-        self.app_metric: str = self.settings.get("app_metric", "pct")
-        self.active_tab = "overview"
-
-        self.css_provider = Gtk.CssProvider()
-        Gtk.StyleContext.add_provider_for_screen(
-            Gdk.Screen.get_default(),
-            self.css_provider,
-            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
-        )
-        self._apply_theme()
-
-        self.set_default_size(940, 760)
-        self.set_size_request(740, 560)
-        self.set_position(Gtk.WindowPosition.CENTER)
+class Badge(Gtk.DrawingArea):
+    def __init__(self, name: str, icon: str, sz: int = 34) -> None:
+        super().__init__(); self.name, self.sz = name, sz
+        self.set_size_request(sz, sz); self.set_valign(Gtk.Align.CENTER); self.pb = None
         try:
-            self.set_default_icon_name("battwatch")
-        except Exception:
-            pass
+            th = Gtk.IconTheme.get_default()
+            if th and icon and th.has_icon(icon): self.pb = th.load_icon(icon, sz-4, Gtk.IconLookupFlags.FORCE_SIZE)
+        except Exception: pass
+        self.connect("draw", self.on_draw)
+    def on_draw(self, _w: Gtk.Widget, cr: cairo.Context) -> bool:
+        s = float(self.sz)
+        if self.pb is not None:
+            rrect(cr, 0, 0, s, s, 9); cr.clip()
+            Gdk.cairo_set_source_pixbuf(cr, self.pb, (s-self.pb.get_width())/2, (s-self.pb.get_height())/2); cr.paint(); return False
+        c1, c2 = BADGES[int(hashlib.md5(self.name.encode()).hexdigest()[:6], 16) % len(BADGES)]
+        g = cairo.LinearGradient(0, 0, 0, s); g.add_color_stop_rgb(0, *rgb(c1)); g.add_color_stop_rgb(1, *rgb(c2))
+        cr.set_source(g); rrect(cr, 0, 0, s, s, 9); cr.fill()
+        lt = "".join(x[0] for x in self.name.split()[:2] if x).upper() or self.name[:1].upper()
+        cr.set_source_rgb(1,1,1); cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(12 if len(lt) > 1 else 14); e = cr.text_extents(lt)
+        cr.move_to((s-e.width)/2 - e.x_bearing, (s-e.height)/2 - e.y_bearing); cr.show_text(lt); return False
 
-        self.indicator = None
-        self.tray_available = False
-        self._init_tray()
+class Bar(Gtk.DrawingArea):
+    def __init__(self, app: "BattWatch", ratio: float, col: str) -> None:
+        super().__init__(); self.app, self.ratio, self.col = app, max(0.0, min(1.0, ratio)), col
+        self.set_size_request(90, 7); self.set_hexpand(True); self.connect("draw", self.on_draw)
+    def on_draw(self, _w: Gtk.Widget, cr: cairo.Context) -> bool:
+        p = self.app.pal(); w, h = self.get_allocated_width(), self.get_allocated_height()
+        cr.set_source_rgb(*rgb(p["trk"])); rrect(cr, 0, 0, w, h, h/2); cr.fill()
+        if self.ratio > 0.01:
+            cr.set_source_rgb(*rgb(p.get(self.col, p["green"]))); rrect(cr, 0, 0, max(h, w*self.ratio), h, h/2); cr.fill()
+        return False
 
+class EnduranceStrip(Gtk.DrawingArea):
+    def __init__(self, app: "BattWatch") -> None:
+        super().__init__(); self.app = app; self.cur_h = 0.0; self.hist_h = 0.0
+        self.set_size_request(-1, 22); self.set_hexpand(True); self.connect("draw", self.on_draw)
+    def set_vals(self, cur_min: float | None, hist_min: float | None) -> None:
+        self.cur_h = (cur_min / 60.0) if cur_min else 0.0
+        self.hist_h = (hist_min / 60.0) if hist_min else 0.0
+        self.queue_draw()
+    def on_draw(self, _w: Gtk.Widget, cr: cairo.Context) -> bool:
+        p = self.app.pal(); w, h = self.get_allocated_width(), self.get_allocated_height()
+        bh = 10.0; y = (h - bh) / 2.0
+        cr.set_source_rgb(*rgb(p["trk"])); rrect(cr, 0, y, w, bh, bh/2); cr.fill()
+        mx = max(6.0, self.cur_h, self.hist_h)
+        if self.hist_h > 0:
+            hw = max(bh, w * min(1.0, self.hist_h / mx))
+            cr.set_source_rgba(*rgb(p["blue"]), 0.45); rrect(cr, 0, y, hw, bh, bh/2); cr.fill()
+        if self.cur_h > 0:
+            cw = max(bh, w * min(1.0, self.cur_h / mx))
+            col = p["green"] if self.cur_h >= 3.5 else (p["orange"] if self.cur_h >= 2.0 else p["red"])
+            cr.set_source_rgb(*rgb(col)); rrect(cr, 0, y, cw, bh, bh/2); cr.fill()
+        if self.hist_h > 0:
+            mx_x = max(3.0, min(w - 3.0, w * min(1.0, self.hist_h / mx)))
+            cr.set_source_rgb(*rgb(p["fg"])); cr.set_line_width(2.0)
+            cr.move_to(mx_x, y - 3); cr.line_to(mx_x, y + bh + 3); cr.stroke()
+        return False
+
+class LevelChart(Gtk.DrawingArea):
+    def __init__(self, app: "BattWatch") -> None:
+        super().__init__(); self.app, self.pts, self.rk, self.hx = app, [], "24h", None
+        self.set_size_request(-1, 150); self.set_hexpand(True)
+        self.add_events(Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+        self.connect("draw", self.on_draw)
+        self.connect("motion-notify-event", lambda _w, e: (setattr(self, "hx", e.x), self.queue_draw(), False)[2])
+        self.connect("leave-notify-event", lambda _w, _e: (setattr(self, "hx", None), self.queue_draw(), False)[2])
+    def set_data(self, pts: list[dict[str, Any]], rk: str) -> None: self.pts, self.rk = pts, rk; self.queue_draw()
+    def on_draw(self, _w: Gtk.Widget, cr: cairo.Context) -> bool:
+        p = self.app.pal(); w, h = self.get_allocated_width(), self.get_allocated_height()
+        pl, pr, pt, pb = 6.0, 38.0, 10.0, 24.0; cw, ch = max(10.0, w-pl-pr), max(10.0, h-pt-pb)
+        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL); cr.set_font_size(9.5)
+        for pct in (0, 50, 100):
+            yy = pt + ch * (1 - pct/100)
+            cr.set_source_rgba(*rgb(p["sep"]), 0.85); cr.set_dash([3,4] if pct == 50 else [])
+            cr.move_to(pl, yy); cr.line_to(pl+cw, yy); cr.stroke(); cr.set_dash([])
+            cr.set_source_rgb(*rgb(p["muted"])); cr.move_to(pl+cw+6, yy+3); cr.show_text(f"{pct}%")
+        if len(self.pts) < 2:
+            cr.set_source_rgb(*rgb(p["muted"])); msg = "Накапливаю историю уровня заряда…"
+            cr.move_to(pl + (cw - cr.text_extents(msg).width)/2, pt + ch/2); cr.show_text(msg); return False
+        t0, t1 = self.pts[0]["ts"], max(self.pts[-1]["ts"], self.pts[0]["ts"] + 60)
+        xo = lambda ts: pl + cw * ((ts - t0)/(t1 - t0))
+        yo = lambda v: pt + ch * (1 - max(0, min(100, v))/100)
+        for i in range(len(self.pts)-1):
+            if self.pts[i]["chg"]:
+                cr.set_source_rgba(*rgb(p["green"]), 0.65)
+                rrect(cr, xo(self.pts[i]["ts"]), pt+ch+4, max(2.0, xo(self.pts[i+1]["ts"])-xo(self.pts[i]["ts"])), 3.5, 1.5); cr.fill()
+        gr, gg, gb = rgb(p["green"])
+        g = cairo.LinearGradient(0, pt, 0, pt+ch); g.add_color_stop_rgba(0, gr, gg, gb, 0.42); g.add_color_stop_rgba(1, gr, gg, gb, 0.02)
+        cr.move_to(xo(self.pts[0]["ts"]), pt+ch)
+        for x in self.pts: cr.line_to(xo(x["ts"]), yo(x["pct"]))
+        cr.line_to(xo(self.pts[-1]["ts"]), pt+ch); cr.close_path(); cr.set_source(g); cr.fill()
+        cr.set_source_rgb(gr, gg, gb); cr.set_line_width(2.4); cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        cr.move_to(xo(self.pts[0]["ts"]), yo(self.pts[0]["pct"]))
+        for x in self.pts[1:]: cr.line_to(xo(x["ts"]), yo(x["pct"]))
+        cr.stroke()
+        fmt = "%H:%M" if self.rk == "24h" else "%d.%m"
+        cr.set_source_rgb(*rgb(p["muted"]))
+        for i in range(5):
+            f = i/4; lbl = datetime.fromtimestamp(t0 + f*(t1-t0)).strftime(fmt)
+            e = cr.text_extents(lbl); cr.move_to(max(pl, min(pl+cw-e.width, pl+f*cw-e.width/2)), h-4); cr.show_text(lbl)
+        if self.hx is not None and pl <= self.hx <= pl+cw:
+            nr = min(self.pts, key=lambda x: abs(xo(x["ts"]) - self.hx))
+            nx, ny = xo(nr["ts"]), yo(nr["pct"])
+            cr.set_source_rgba(*rgb(p["muted"]), 0.5); cr.move_to(nx, pt); cr.line_to(nx, pt+ch); cr.stroke()
+            cr.set_source_rgb(gr, gg, gb); cr.arc(nx, ny, 4.5, 0, 2*math.pi); cr.fill()
+            sc_s = "" if nr.get("scr") is None else (" • экран вкл" if nr["scr"] == 1 else " • экран выкл")
+            txt = f"{datetime.fromtimestamp(nr['ts']).strftime('%d.%m %H:%M')} • {nr['pct']:.0f}%{' ⚡' if nr['chg'] else ''} • {nr['w']:.1f} Вт{sc_s}"
+            e = cr.text_extents(txt); tw, th = e.width+14, 22
+            tx = nx+10 if nx+10+tw < w-4 else nx-tw-10; ty = max(4.0, min(pt+ch-th, ny-th/2))
+            cr.set_source_rgba(*rgb(p["card2"]), 0.96); rrect(cr, tx, ty, tw, th, 7); cr.fill()
+            cr.set_source_rgb(*rgb(p["fg"])); cr.move_to(tx+7, ty+15); cr.show_text(txt)
+        return False
+
+class ActivityChart(Gtk.DrawingArea):
+    def __init__(self, app: "BattWatch") -> None:
+        super().__init__(); self.app, self.b, self.rk, self.hx = app, [], "24h", None
+        self.set_size_request(-1, 128); self.set_hexpand(True)
+        self.add_events(Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+        self.connect("draw", self.on_draw)
+        self.connect("motion-notify-event", lambda _w, e: (setattr(self, "hx", e.x), self.queue_draw(), False)[2])
+        self.connect("leave-notify-event", lambda _w, _e: (setattr(self, "hx", None), self.queue_draw(), False)[2])
+    def set_data(self, b: list[dict[str, Any]], rk: str) -> None:
+        self.b, self.rk = b, rk; self.queue_draw()
+    def on_draw(self, _w: Gtk.Widget, cr: cairo.Context) -> bool:
+        p = self.app.pal(); w, h = self.get_allocated_width(), self.get_allocated_height()
+        pl, pr, pt, pb = 6.0, 38.0, 12.0, 22.0; cw, ch = max(10.0, w-pl-pr), max(10.0, h-pt-pb)
+        mx_raw = max([x["on_m"] + x["off_m"] for x in self.b], default=0.0)
+        mx = 60.0 if self.rk == "24h" else max(60.0, math.ceil(mx_raw / 60.0) * 60.0)
+        if mx_raw > mx: mx = math.ceil(mx_raw / 15.0) * 15.0
+        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL); cr.set_font_size(9.5)
+        for f in (0.0, 0.5, 1.0):
+            yy = pt + ch*(1-f); cr.set_source_rgba(*rgb(p["sep"]), 0.8)
+            cr.set_dash([3,4] if f == 0.5 else []); cr.move_to(pl, yy); cr.line_to(pl+cw, yy); cr.stroke(); cr.set_dash([])
+            lbl = f"{int(mx*f)}м" if mx < 120 else f"{mx*f/60:.0f}ч"
+            cr.set_source_rgb(*rgb(p["muted"])); cr.move_to(pl+cw+6, yy+3); cr.show_text(lbl)
+        if not self.b: return False
+        step = cw/len(self.b); bw = max(3.0, min(28.0, step*0.64)); hi = None
+        for i, x in enumerate(self.b):
+            bx = pl + i*step + (step-bw)/2
+            ih = self.hx is not None and pl+i*step <= self.hx < pl+(i+1)*step
+            if ih: hi = i
+            on_h = (x["on_m"]/mx)*ch; off_h = (x["off_m"]/mx)*ch
+            if on_h <= 0.6 and off_h <= 0.6:
+                cr.set_source_rgba(*rgb(p["trk"]), 0.7); rrect(cr, bx, pt+ch-2.5, bw, 2.5, 1.2); cr.fill(); continue
+            if on_h > 0.6:
+                cr.set_source_rgba(*rgb(p["blue"]), 1.0 if ih else 0.90)
+                rrect(cr, bx, pt+ch-on_h, bw, max(3.0, on_h), min(4.0, bw/2)); cr.fill()
+            if off_h > 0.6:
+                cr.set_source_rgba(*rgb(p["cyan"]), 0.85 if ih else 0.52)
+                y_off = pt+ch-on_h-off_h - (1.5 if on_h > 0.6 else 0.0)
+                rrect(cr, bx, max(pt, y_off), bw, max(2.5, off_h), min(3.5, bw/2)); cr.fill()
+        cr.set_source_rgb(*rgb(p["muted"]))
+        stride = max(1, len(self.b)//6)
+        for i in range(0, len(self.b), stride):
+            lb = self.b[i]["lbl"]; e = cr.text_extents(lb)
+            cr.move_to(max(pl, min(pl+cw-e.width, pl+i*step+step/2-e.width/2)), h-4); cr.show_text(lb)
+        if hi is not None:
+            it = self.b[hi]
+            w_s = f" • {it['w']:.1f} Вт" if it["w"] > 0.1 else ""
+            txt = f"{it['lbl']} • Вкл: {common.fmt_dur(it['on_m'])} • Выкл: {common.fmt_dur(it['off_m'])}{w_s}"
+            tw = cr.text_extents(txt).width+14; tx = max(4.0, min(w-tw-4, pl+hi*step+step/2-tw/2))
+            cr.set_source_rgba(*rgb(p["card2"]), 0.96); rrect(cr, tx, 2, tw, 20, 7); cr.fill()
+            cr.set_source_rgb(*rgb(p["fg"])); cr.move_to(tx+7, 15); cr.show_text(txt)
+        return False
+
+class HealthChart(Gtk.DrawingArea):
+    def __init__(self, app: "BattWatch") -> None:
+        super().__init__(); self.app, self.rows = app, []
+        self.set_size_request(-1, 108); self.set_hexpand(True); self.connect("draw", self.on_draw)
+    def set_data(self, rows: list[dict[str, Any]]) -> None: self.rows = rows; self.queue_draw()
+    def on_draw(self, _w: Gtk.Widget, cr: cairo.Context) -> bool:
+        p = self.app.pal(); w, h = self.get_allocated_width(), self.get_allocated_height()
+        pl, pr, pt, pb = 10.0, 42.0, 10.0, 20.0; cw, ch = max(10.0, w-pl-pr), max(10.0, h-pt-pb)
+        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL); cr.set_font_size(9.5)
+        if len(self.rows) < 2:
+            cr.set_source_rgb(*rgb(p["muted"])); msg = "Тренд появится после нескольких дней замеров"
+            cr.move_to(max(pl, (w-cr.text_extents(msg).width)/2), h/2); cr.show_text(msg); return False
+        vs = [r["h"] for r in self.rows]
+        lo, hi = max(0.0, math.floor((min(vs)-2)/5)*5), min(105.0, math.ceil((max(vs)+2)/5)*5)
+        if hi - lo < 5: hi = lo + 5
+        for v in (lo, (lo+hi)/2, hi):
+            yy = pt+ch*(1-(v-lo)/(hi-lo)); cr.set_source_rgba(*rgb(p["sep"]), 0.7); cr.move_to(pl, yy); cr.line_to(pl+cw, yy); cr.stroke()
+            cr.set_source_rgb(*rgb(p["muted"])); cr.move_to(pl+cw+5, yy+3); cr.show_text(f"{v:.0f}%")
+        cr.set_source_rgb(*rgb(p["orange"])); cr.set_line_width(2.4)
+        for i, r in enumerate(self.rows):
+            xx, yy = pl+(i/(len(self.rows)-1))*cw, pt+ch*(1-(r["h"]-lo)/(hi-lo))
+            cr.move_to(xx, yy) if i == 0 else cr.line_to(xx, yy)
+        cr.stroke(); return False
+
+class BattWatch(Gtk.Window):
+    def __init__(self, start_tray: bool = False) -> None:
+        super().__init__(title=common.APP_NAME)
+        self.cfg = common.load_settings()
+        self.model = common.laptop_model()
+        self.theme_mode = self.cfg.get("theme", "auto")
+        self.rk = self.cfg.get("range_key", "24h")
+        self.metric = self.cfg.get("app_metric", "pct")
+        if self.metric not in {"pct", "time", "wh"}: self.metric = "pct"
+        self.tab = "overview"
+        self.syncing_sw = False
         self.last_bat: dict[str, Any] = {}
-        self.last_sensors: dict[str, Any] = {}
-        self.nvidia_info: str | None = None
+        self.last_sns: dict[str, Any] = {}
+        self.last_est: dict[str, Any] = {}
+        self.last_scr: dict[str, Any] = {}
+        self.last_sleep: list[dict[str, Any]] = []
+        self.nv_info: str | None = None
+        self.ind = None; self.tray_ok = False
+        self.tm_eta = None; self.tm_end = None; self.tm_scr = None
+
+        self.css = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), self.css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self._apply_theme()
+        self.set_default_size(980, 820); self.set_size_request(760, 560); self.set_position(Gtk.WindowPosition.CENTER)
+        try: self.set_default_icon_name("battwatch")
+        except Exception: pass
+
+        self._init_tray()
         self._build_ui()
+        self.connect("delete-event", self._on_del)
+        try: GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, self._on_usr1)
+        except Exception: pass
 
-        self.connect("delete-event", self._on_delete_event)
+        threading.Thread(target=self._bootstrap, daemon=True).start()
+        GLib.timeout_add_seconds(3, lambda: (threading.Thread(target=self._live_work, daemon=True).start(), True)[1])
+        GLib.timeout_add_seconds(30, lambda: (threading.Thread(target=self._hist_work, daemon=True).start(), True)[1])
 
-        # Ensure DB has initial rows immediately on fresh start
-        threading.Thread(target=self._bootstrap_and_refresh, daemon=True).start()
-        GLib.timeout_add_seconds(3, self._tick_live)
-        GLib.timeout_add_seconds(30, self._tick_history)
+        if not (start_tray and self.tray_ok): self.show_all()
 
-    def palette(self) -> dict[str, str]:
-        return IOS_DARK if self.theme_name == "dark" else IOS_LIGHT
-
+    def is_dark(self) -> bool: return common.is_sys_dark() if self.theme_mode == "auto" else (self.theme_mode == "dark")
+    def pal(self) -> dict[str, str]: return DARK if self.is_dark() else LIGHT
     def _apply_theme(self) -> None:
-        self.css_provider.load_from_data(build_css(self.palette()))
-        settings = Gtk.Settings.get_default()
-        if settings:
-            settings.set_property("gtk-application-prefer-dark-theme", self.theme_name == "dark")
+        try: self.css.load_from_data(make_css(self.pal()))
+        except Exception as e: print(f"CSS warning: {e}", file=sys.stderr)
+        s = Gtk.Settings.get_default()
+        if s: s.set_property("gtk-application-prefer-dark-theme", self.is_dark())
+
+    def _on_usr1(self) -> bool: self.show_all(); self.present(); return True
+    def _on_del(self, _w: Gtk.Widget, _e: Gdk.Event) -> bool:
+        if self.tray_ok: self.hide(); return True
+        Gtk.main_quit(); return False
 
     def _init_tray(self) -> None:
-        if AppIndicator is None or not self.settings.get("tray_enabled", True):
-            return
+        if AppInd is None or not self.cfg.get("tray_enabled", True): return
         try:
-            ind = AppIndicator.Indicator.new(
-                "battwatch-indicator",
-                "battwatch",
-                AppIndicator.IndicatorCategory.HARDWARE,
-            )
-            ind.set_status(AppIndicator.IndicatorStatus.ACTIVE)
-            menu = Gtk.Menu()
+            ind = AppInd.Indicator.new("battwatch-ind", "battwatch", AppInd.IndicatorCategory.HARDWARE)
+            m = Gtk.Menu()
+            self.tm_eta = Gtk.MenuItem(label="Время: расчёт…"); self.tm_eta.set_sensitive(False); m.append(self.tm_eta)
+            self.tm_end = Gtk.MenuItem(label="100%→0%: —"); self.tm_end.set_sensitive(False); m.append(self.tm_end)
+            self.tm_scr = Gtk.MenuItem(label="Экран сегодня: —"); self.tm_scr.set_sensitive(False); m.append(self.tm_scr)
+            m.append(Gtk.SeparatorMenuItem())
+            for lbl, fn in [("Открыть BattWatch", lambda _w: (self.show_all(), self.present())),
+                            ("Переключить «Эконом»", self._toggle_lp),
+                            ("Обновить замер", lambda _w: self._manual_ref())]:
+                it = Gtk.MenuItem(label=lbl); it.connect("activate", fn); m.append(it)
+            m.append(Gtk.SeparatorMenuItem())
+            iq = Gtk.MenuItem(label="Выход"); iq.connect("activate", lambda _w: Gtk.main_quit()); m.append(iq)
+            m.show_all()
+            ind.set_menu(m)
+            ind.set_status(AppInd.IndicatorStatus.ACTIVE)
+            self.ind = ind; self.tray_ok = True
+        except Exception as e:
+            print(f"Tray error: {e}", file=sys.stderr)
+            self.tray_ok = False
 
-            item_open = Gtk.MenuItem(label="Открыть BattWatch")
-            item_open.connect("activate", lambda _w: self._show_window())
-            menu.append(item_open)
-
-            item_ref = Gtk.MenuItem(label="Обновить замер сейчас")
-            item_ref.connect("activate", lambda _w: self._manual_refresh())
-            menu.append(item_ref)
-
-            menu.append(Gtk.SeparatorMenuItem())
-            item_quit = Gtk.MenuItem(label="Выход")
-            item_quit.connect("activate", lambda _w: Gtk.main_quit())
-            menu.append(item_quit)
-
-            menu.show_all()
-            ind.set_menu(menu)
-            self.indicator = ind
-            self.tray_available = True
-        except Exception:
-            self.tray_available = False
-
-    def _show_window(self) -> None:
-        self.show_all()
-        self.present()
-
-    def _on_delete_event(self, _w: Gtk.Widget, _ev: Gdk.Event) -> bool:
-        if self.tray_available:
-            self.hide()
-            return True
-        Gtk.main_quit()
-        return False
+    def _card(self, sp: int = 10) -> Gtk.Box:
+        b = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=sp); b.get_style_context().add_class("ios-card"); return b
+    def _scroll(self) -> tuple[Gtk.ScrolledWindow, Gtk.Box]:
+        sw = Gtk.ScrolledWindow(); sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        bx = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=13)
+        bx.set_margin_start(20); bx.set_margin_end(20); bx.set_margin_top(10); bx.set_margin_bottom(22)
+        sw.add(bx); return sw, bx
+    def _kv(self, k: str, v: str, last: bool = False, cls: str | None = None) -> Gtk.Box:
+        r = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        r.get_style_context().add_class("ios-row-last" if last else "ios-row")
+        lk = Gtk.Label(label=k); lk.set_xalign(0); lk.get_style_context().add_class("muted")
+        lv = Gtk.Label(label=v); lv.set_xalign(1); lv.set_line_wrap(True); lv.set_max_width_chars(48)
+        if cls: lv.get_style_context().add_class(cls)
+        r.pack_start(lk, False, False, 0); r.pack_end(lv, True, True, 0); return r
+    def _clr(self, box: Gtk.Box) -> None:
+        for ch in box.get_children(): box.remove(ch)
 
     def _build_ui(self) -> None:
-        hb = Gtk.HeaderBar()
-        hb.set_show_close_button(True)
-        hb.get_style_context().add_class("bw-header")
-        hb.set_title(common.APP_NAME)
-        hb.set_subtitle(f"v{common.APP_VERSION} • {self.laptop_model}")
-        self.set_titlebar(hb)
+        hb = Gtk.HeaderBar(); hb.set_show_close_button(True); hb.get_style_context().add_class("bw-hdr")
+        hb.set_title(common.APP_NAME); hb.set_subtitle(f"v{common.APP_VERSION} • {self.model}"); self.set_titlebar(hb)
 
-        btn_refresh = Gtk.Button(label="↻")
-        btn_refresh.set_tooltip_text("Сделать замер и обновить графики")
-        btn_refresh.get_style_context().add_class("ios-icon-btn")
-        btn_refresh.connect("clicked", lambda _w: self._manual_refresh())
-        hb.pack_end(btn_refresh)
+        b_ref = Gtk.Button(label="↻"); b_ref.get_style_context().add_class("ios-btn")
+        b_ref.connect("clicked", lambda _w: self._manual_ref()); hb.pack_end(b_ref)
+        self.b_th = Gtk.Button(label=self._th_lbl()); self.b_th.get_style_context().add_class("ios-btn")
+        self.b_th.set_tooltip_text("Тема: Авто / Тёмная / Светлая"); self.b_th.connect("clicked", self._cyc_theme); hb.pack_end(self.b_th)
+        self.b_lp = Gtk.Button(label="Эконом"); self.b_lp.get_style_context().add_class("ios-btn")
+        self.b_lp.set_tooltip_text("Режим энергосбережения (power-saver + яркость 40%)")
+        self.b_lp.connect("clicked", self._toggle_lp); hb.pack_end(self.b_lp)
+        if self.cfg.get("lp_active"): self.b_lp.get_style_context().add_class("ios-lp-on")
+        b_ex = Gtk.Button(label="Экспорт"); b_ex.get_style_context().add_class("ios-btn")
+        b_ex.connect("clicked", lambda _w: self._export()); hb.pack_start(b_ex)
 
-        self.btn_theme = Gtk.Button(label="☀" if self.theme_name == "dark" else "☾")
-        self.btn_theme.set_tooltip_text("Светлая / тёмная тема")
-        self.btn_theme.get_style_context().add_class("ios-icon-btn")
-        self.btn_theme.connect("clicked", self._toggle_theme)
-        hb.pack_end(self.btn_theme)
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL); root.get_style_context().add_class("bw-root"); self.add(root)
+        nav = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        nav.set_margin_start(20); nav.set_margin_end(20); nav.set_margin_top(12); nav.set_margin_bottom(2)
+        root.pack_start(nav, False, False, 0)
 
-        btn_export = Gtk.Button(label="Экспорт")
-        btn_export.set_tooltip_text("Сохранить отчёт в ~/Downloads")
-        btn_export.get_style_context().add_class("ios-icon-btn")
-        btn_export.connect("clicked", lambda _w: self._export_report())
-        hb.pack_start(btn_export)
+        tbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2); tbox.get_style_context().add_class("ios-seg-box")
+        self.tbtns: dict[str, Gtk.Button] = {}
+        for k, t in (("overview","Обзор"),("apps","Приложения"),("health","Состояние")):
+            b = Gtk.Button(label=t); b.get_style_context().add_class("ios-seg")
+            b.connect("clicked", lambda _w, kk=k: self._sw_tab(kk)); tbox.pack_start(b, False, False, 0); self.tbtns[k] = b
+        nav.pack_start(tbox, False, False, 0)
 
-        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        root.get_style_context().add_class("bw-root")
-        self.add(root)
+        rbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2); rbox.get_style_context().add_class("ios-seg-box")
+        self.rbtns: dict[str, Gtk.Button] = {}
+        for k, t in (("24h","Последние 24 ч"),("10d","Последние 10 дн")):
+            b = Gtk.Button(label=t); b.get_style_context().add_class("ios-seg")
+            b.connect("clicked", lambda _w, kk=k: self._sw_rk(kk)); rbox.pack_start(b, False, False, 0); self.rbtns[k] = b
+        nav.pack_end(rbox, False, False, 0)
 
-        # Top iOS segmented navigation bar
-        nav_wrap = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        nav_wrap.set_margin_start(18)
-        nav_wrap.set_margin_end(18)
-        nav_wrap.set_margin_top(12)
-        nav_wrap.set_margin_bottom(6)
-        root.pack_start(nav_wrap, False, False, 0)
-
-        tab_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
-        tab_box.get_style_context().add_class("ios-seg-box")
-        self.tab_buttons: dict[str, Gtk.Button] = {}
-        for key, title in (
-            ("overview", "Обзор"),
-            ("apps", "Приложения"),
-            ("health", "Здоровье и датчики"),
-        ):
-            b = Gtk.Button(label=title)
-            b.get_style_context().add_class("ios-seg")
-            b.connect("clicked", lambda _w, k=key: self._switch_tab(k))
-            tab_box.pack_start(b, False, False, 0)
-            self.tab_buttons[key] = b
-        nav_wrap.pack_start(tab_box, False, False, 0)
-
-        # Right range segmented control (24h / 10d)
-        range_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
-        range_box.get_style_context().add_class("ios-seg-box")
-        self.range_buttons: dict[str, Gtk.Button] = {}
-        for key, title in (("24h", "24 ч"), ("10d", "10 дн")):
-            b = Gtk.Button(label=title)
-            b.get_style_context().add_class("ios-seg")
-            b.connect("clicked", lambda _w, k=key: self._switch_range(k))
-            range_box.pack_start(b, False, False, 0)
-            self.range_buttons[key] = b
-        nav_wrap.pack_end(range_box, False, False, 0)
-
-        self.stack = Gtk.Stack()
-        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
-        self.stack.set_transition_duration(180)
+        self.stack = Gtk.Stack(); self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE); self.stack.set_transition_duration(180)
         root.pack_start(self.stack, True, True, 0)
+        self.stack.add_named(self._pg_overview(), "overview")
+        self.stack.add_named(self._pg_apps(), "apps")
+        self.stack.add_named(self._pg_health(), "health")
+        self._sync_segs()
 
-        self.stack.add_named(self._build_overview_page(), "overview")
-        self.stack.add_named(self._build_apps_page(), "apps")
-        self.stack.add_named(self._build_health_page(), "health")
+    def _pg_overview(self) -> Gtk.Widget:
+        sw, bx = self._scroll()
 
-        self._sync_segment_styles()
+        # CARD 1: HERO BATTERY + BIG PROMINENT COUNTDOWN
+        hero = self._card(12)
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=18)
 
-    def _make_card(self, spacing: int = 10) -> Gtk.Box:
-        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=spacing)
-        card.get_style_context().add_class("ios-card")
-        return card
+        left = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14); left.set_valign(Gtk.Align.CENTER)
+        self.pill = BatPill(self); left.pack_start(self.pill, False, False, 0)
+        ltxt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        self.l_pct = Gtk.Label(label="—%"); self.l_pct.set_xalign(0); self.l_pct.get_style_context().add_class("hero-pct")
+        self.l_st = Gtk.Label(label="Чтение датчиков…"); self.l_st.set_xalign(0); self.l_st.get_style_context().add_class("fg2")
+        self.l_chip = Gtk.Label(label="Здоровье: —"); self.l_chip.set_xalign(0); self.l_chip.set_margin_top(2); self.l_chip.get_style_context().add_class("chip-g")
+        ltxt.pack_start(self.l_pct, False, False, 0); ltxt.pack_start(self.l_st, False, False, 0)
+        ltxt.pack_start(self.l_chip, False, False, 0); left.pack_start(ltxt, False, False, 0)
+        top.pack_start(left, False, False, 0)
 
-    def _make_scroll_page(self) -> tuple[Gtk.ScrolledWindow, Gtk.Box]:
-        sw = Gtk.ScrolledWindow()
-        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        inner.set_margin_start(18)
-        inner.set_margin_end(18)
-        inner.set_margin_top(8)
-        inner.set_margin_bottom(18)
-        sw.add(inner)
-        return sw, inner
+        vsep = Gtk.Box(); vsep.get_style_context().add_class("ios-vsep"); top.pack_start(vsep, False, False, 0)
 
-    def _build_overview_page(self) -> Gtk.Widget:
-        sw, box = self._make_scroll_page()
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3); right.set_valign(Gtk.Align.CENTER)
+        self.l_eta_t = Gtk.Label(label="ОСТАЛОСЬ ВРЕМЕНИ"); self.l_eta_t.set_xalign(0); self.l_eta_t.get_style_context().add_class("sec")
+        self.l_eta = Gtk.Label(label="—"); self.l_eta.set_xalign(0); self.l_eta.get_style_context().add_class("hero-eta")
+        self.l_eta_s = Gtk.Label(label="расчёт по сглаженному расходу…"); self.l_eta_s.set_xalign(0); self.l_eta_s.set_line_wrap(True); self.l_eta_s.get_style_context().add_class("fg2")
+        self.l_eta_2 = Gtk.Label(label=""); self.l_eta_2.set_xalign(0); self.l_eta_2.set_line_wrap(True); self.l_eta_2.get_style_context().add_class("muted")
+        for w in (self.l_eta_t, self.l_eta, self.l_eta_s, self.l_eta_2): right.pack_start(w, False, False, 0)
+        top.pack_start(right, True, True, 0)
+        hero.pack_start(top, False, False, 0)
 
-        # Hero battery card
-        hero = self._make_card(12)
-        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
-        self.hero_pill = BatteryPillWidget(self)
-        top_row.pack_start(self.hero_pill, False, False, 0)
+        gr = Gtk.Grid(); gr.set_column_spacing(8); gr.set_column_homogeneous(True); self.plbl: dict[str, Gtk.Label] = {}
+        for i, (k, t) in enumerate([("p","МОЩНОСТЬ"),("v","НАПРЯЖ."),("a","ТОК"),("t","ТЕМП. АКБ"),("e","ВТ·Ч")]):
+            pl = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2); pl.get_style_context().add_class("ios-pill")
+            lt = Gtk.Label(label=t); lt.set_xalign(0); lt.get_style_context().add_class("sec")
+            lv = Gtk.Label(label="—"); lv.set_xalign(0); lv.get_style_context().add_class("vbig")
+            pl.pack_start(lt, False, False, 0); pl.pack_start(lv, False, False, 0); gr.attach(pl, i, 0, 1, 1); self.plbl[k] = lv
+        hero.pack_start(gr, False, False, 0); bx.pack_start(hero, False, False, 0)
 
-        mid = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        self.lbl_hero_pct = Gtk.Label(label="—%")
-        self.lbl_hero_pct.set_xalign(0.0)
-        self.lbl_hero_pct.get_style_context().add_class("hero-pct")
-        self.lbl_hero_status = Gtk.Label(label="Чтение датчиков…")
-        self.lbl_hero_status.set_xalign(0.0)
-        self.lbl_hero_status.get_style_context().add_class("muted")
-        mid.pack_start(self.lbl_hero_pct, False, False, 0)
-        mid.pack_start(self.lbl_hero_status, False, False, 0)
-        top_row.pack_start(mid, True, True, 0)
+        # CARD 2: DEDICATED ENDURANCE FORECAST (100% -> 0%)
+        ec = self._card(9)
+        eh = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        et = Gtk.Label(label="СКОЛЬКО ПРОТЯНЕТ АКБ (100% → 0%)"); et.get_style_context().add_class("sec")
+        self.l_lc = Gtk.Label(label=""); self.l_lc.get_style_context().add_class("muted")
+        eh.pack_start(et, False, False, 0); eh.pack_end(self.l_lc, False, False, 0); ec.pack_start(eh, False, False, 0)
 
-        right_health = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        right_health.set_valign(Gtk.Align.CENTER)
-        t_hl = Gtk.Label(label="МАКС. ЁМКОСТЬ")
-        t_hl.set_xalign(1.0)
-        t_hl.get_style_context().add_class("section-title")
-        self.lbl_hero_health = Gtk.Label(label="—%")
-        self.lbl_hero_health.set_xalign(1.0)
-        self.lbl_hero_health.get_style_context().add_class("val-green")
-        self.lbl_hero_cycles = Gtk.Label(label="Циклы: —")
-        self.lbl_hero_cycles.set_xalign(1.0)
-        self.lbl_hero_cycles.get_style_context().add_class("muted")
-        right_health.pack_start(t_hl, False, False, 0)
-        right_health.pack_start(self.lbl_hero_health, False, False, 0)
-        right_health.pack_start(self.lbl_hero_cycles, False, False, 0)
-        top_row.pack_end(right_health, False, False, 0)
-        hero.pack_start(top_row, False, False, 0)
+        egr = Gtk.Grid(); egr.set_column_spacing(10); egr.set_column_homogeneous(True)
+        self.ev: dict[str, tuple[Gtk.Label, Gtk.Label]] = {}
+        for i, (k, t, cls) in enumerate([
+            ("now", "ПО ТЕКУЩЕЙ НАГРУЗКЕ", "tile-green"),
+            ("hist", "СРЕДНЕЕ ЗА 7 ДНЕЙ", "tile-blue"),
+            ("safe", "100% → 20% (БЕРЕЖНО)", "tile-orange"),
+        ]):
+            sc = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3); sc.get_style_context().add_class("ios-subcard")
+            lt = Gtk.Label(label=t); lt.set_xalign(0); lt.get_style_context().add_class("sec")
+            lv = Gtk.Label(label="—"); lv.set_xalign(0); lv.get_style_context().add_class(cls)
+            ls = Gtk.Label(label=""); ls.set_xalign(0); ls.set_line_wrap(True); ls.get_style_context().add_class("muted")
+            sc.pack_start(lt, False, False, 0); sc.pack_start(lv, False, False, 0); sc.pack_start(ls, False, False, 0)
+            egr.attach(sc, i, 0, 1, 1); self.ev[k] = (lv, ls)
+        ec.pack_start(egr, False, False, 0)
+        self.end_strip = EnduranceStrip(self); ec.pack_start(self.end_strip, False, False, 0)
+        self.l_bm = Gtk.Label(label="Ориентир по мощности: —"); self.l_bm.set_xalign(0); self.l_bm.set_line_wrap(True); self.l_bm.get_style_context().add_class("muted")
+        ec.pack_start(self.l_bm, False, False, 0); bx.pack_start(ec, False, False, 0)
 
-        # Quick stat pills
-        stats_grid = Gtk.Grid()
-        stats_grid.set_column_spacing(8)
-        stats_grid.set_column_homogeneous(True)
-        self.pill_labels: dict[str, Gtk.Label] = {}
-        for idx, (key, title) in enumerate(
-            [
-                ("power", "МОЩНОСТЬ"),
-                ("voltage", "НАПРЯЖЕНИЕ"),
-                ("current", "ТОК"),
-                ("temp", "ТЕМПЕРАТУРА"),
-                ("energy", "ЗАРЯД ВТ·Ч"),
-            ]
-        ):
-            pill = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-            pill.get_style_context().add_class("ios-pill")
-            lt = Gtk.Label(label=title)
-            lt.set_xalign(0.0)
-            lt.get_style_context().add_class("section-title")
-            lv = Gtk.Label(label="—")
-            lv.set_xalign(0.0)
-            lv.get_style_context().add_class("val-big")
-            pill.pack_start(lt, False, False, 0)
-            pill.pack_start(lv, False, False, 0)
-            stats_grid.attach(pill, idx, 0, 1, 1)
-            self.pill_labels[key] = lv
-        hero.pack_start(stats_grid, False, False, 0)
-        box.pack_start(hero, False, False, 0)
+        # CARD 3: iOS STYLE PAIRED CHARTS (BATTERY LEVEL + SCREEN ACTIVITY)
+        cc = self._card(8)
+        ch = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        cl = Gtk.Label(label="УРОВЕНЬ ЗАРЯДА"); cl.get_style_context().add_class("sec")
+        cn = Gtk.Label(label="Зелёная полоса — зарядка"); cn.get_style_context().add_class("muted")
+        ch.pack_start(cl, False, False, 0); ch.pack_end(cn, False, False, 0); cc.pack_start(ch, False, False, 0)
+        self.lchart = LevelChart(self); cc.pack_start(self.lchart, False, False, 0)
 
-        # Graphs card (iOS Battery Level + Activity)
-        charts_card = self._make_card(8)
-        ch_head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
-        lbl_lvl = Gtk.Label(label="УРОВЕНЬ ЗАРЯДА")
-        lbl_lvl.get_style_context().add_class("section-title")
-        self.lbl_chart_note = Gtk.Label(label="Зелёная полоса внизу — зарядка от сети")
-        self.lbl_chart_note.get_style_context().add_class("muted")
-        ch_head.pack_start(lbl_lvl, False, False, 0)
-        ch_head.pack_end(self.lbl_chart_note, False, False, 0)
-        charts_card.pack_start(ch_head, False, False, 0)
+        ah = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL); ah.set_margin_top(6)
+        al = Gtk.Label(label="АКТИВНОСТЬ ЭКРАНА"); al.get_style_context().add_class("sec")
+        lg = Gtk.Label(label="● Синий: вкл   ● Голубой: выкл/фон"); lg.get_style_context().add_class("muted")
+        ah.pack_start(al, False, False, 0); ah.pack_end(lg, False, False, 0); cc.pack_start(ah, False, False, 0)
+        self.achart = ActivityChart(self); cc.pack_start(self.achart, False, False, 0)
 
-        self.bat_chart = BatteryChartWidget(self)
-        charts_card.pack_start(self.bat_chart, False, False, 0)
+        # Two big iOS Screen Time Tiles directly under the activity bars
+        sgr = Gtk.Grid(); sgr.set_column_spacing(10); sgr.set_column_homogeneous(True); sgr.set_margin_top(4)
+        sc1 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2); sc1.get_style_context().add_class("ios-subcard")
+        t1 = Gtk.Label(label="ЭКРАН ВКЛЮЧЁН"); t1.set_xalign(0); t1.get_style_context().add_class("sec-blue")
+        self.l_son = Gtk.Label(label="—"); self.l_son.set_xalign(0); self.l_son.get_style_context().add_class("tile-blue")
+        self.l_son_s = Gtk.Label(label="сбор данных запущен"); self.l_son_s.set_xalign(0); self.l_son_s.set_line_wrap(True); self.l_son_s.get_style_context().add_class("muted")
+        for w in (t1, self.l_son, self.l_son_s): sc1.pack_start(w, False, False, 0)
 
-        lbl_pwr = Gtk.Label(label="АКТИВНОСТЬ / СРЕДНЯЯ МОЩНОСТЬ (ВТ)")
-        lbl_pwr.set_xalign(0.0)
-        lbl_pwr.set_margin_top(6)
-        lbl_pwr.get_style_context().add_class("section-title")
-        charts_card.pack_start(lbl_pwr, False, False, 0)
+        sc2 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2); sc2.get_style_context().add_class("ios-subcard")
+        t2 = Gtk.Label(label="ЭКРАН ВЫКЛ. / СОН"); t2.set_xalign(0); t2.get_style_context().add_class("sec")
+        self.l_soff = Gtk.Label(label="—"); self.l_soff.set_xalign(0); self.l_soff.get_style_context().add_class("tile-big")
+        self.l_soff_s = Gtk.Label(label="простой и сон"); self.l_soff_s.set_xalign(0); self.l_soff_s.set_line_wrap(True); self.l_soff_s.get_style_context().add_class("muted")
+        for w in (t2, self.l_soff, self.l_soff_s): sc2.pack_start(w, False, False, 0)
+        sgr.attach(sc1, 0, 0, 1, 1); sgr.attach(sc2, 1, 0, 1, 1); cc.pack_start(sgr, False, False, 0)
 
-        self.pwr_chart = PowerBarsWidget(self)
-        charts_card.pack_start(self.pwr_chart, False, False, 0)
-        box.pack_start(charts_card, False, False, 0)
+        self.l_today = Gtk.Label(label=""); self.l_today.set_xalign(0); self.l_today.get_style_context().add_class("muted")
+        cc.pack_start(self.l_today, False, False, 0)
+        bx.pack_start(cc, False, False, 0)
 
-        # Top apps preview card
-        top_card = self._make_card(6)
-        th = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
-        tl = Gtk.Label(label="РАСХОД АККУМУЛЯТОРА ПО ПРИЛОЖЕНИЯМ")
-        tl.get_style_context().add_class("section-title")
-        btn_all = Gtk.Button(label="Все приложения →")
-        btn_all.get_style_context().add_class("ios-icon-btn")
-        btn_all.connect("clicked", lambda _w: self._switch_tab("apps"))
-        th.pack_start(tl, False, False, 0)
-        th.pack_end(btn_all, False, False, 0)
-        top_card.pack_start(th, False, False, 0)
+        # CARD 4: INSIGHTS
+        self.ins_card = self._card(5)
+        it = Gtk.Label(label="СОВЕТЫ И ЗАМЕЧАНИЯ"); it.set_xalign(0); it.get_style_context().add_class("sec")
+        self.ins_card.pack_start(it, False, False, 0)
+        self.ins_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3); self.ins_card.pack_start(self.ins_box, False, False, 0)
+        bx.pack_start(self.ins_card, False, False, 0)
 
-        self.lbl_preview_source = Gtk.Label(label="")
-        self.lbl_preview_source.set_xalign(0.0)
-        self.lbl_preview_source.get_style_context().add_class("muted")
-        top_card.pack_start(self.lbl_preview_source, False, False, 0)
+        # CARD 5: APPS PREVIEW
+        ac = self._card(6)
+        aph = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        apl = Gtk.Label(label="РАСХОД АКБ ПО ПРИЛОЖЕНИЯМ"); apl.get_style_context().add_class("sec")
+        ba = Gtk.Button(label="Все приложения →"); ba.get_style_context().add_class("ios-btn")
+        ba.connect("clicked", lambda _w: self._sw_tab("apps"))
+        aph.pack_start(apl, False, False, 0); aph.pack_end(ba, False, False, 0); ac.pack_start(aph, False, False, 0)
+        self.l_src = Gtk.Label(label=""); self.l_src.set_xalign(0); self.l_src.get_style_context().add_class("muted")
+        ac.pack_start(self.l_src, False, False, 0)
+        self.ov_apps = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2); ac.pack_start(self.ov_apps, False, False, 0)
+        bx.pack_start(ac, False, False, 0)
 
-        self.overview_apps_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        top_card.pack_start(self.overview_apps_box, False, False, 0)
-        box.pack_start(top_card, False, False, 0)
+        # CARD 6: SESSIONS & SLEEP
+        sc = self._card(5)
+        st = Gtk.Label(label="ПОСЛЕДНИЕ РАЗРЯДЫ И СОН"); st.set_xalign(0); st.get_style_context().add_class("sec")
+        sc.pack_start(st, False, False, 0)
+        self.l_week = Gtk.Label(label=""); self.l_week.set_xalign(0); self.l_week.get_style_context().add_class("muted")
+        sc.pack_start(self.l_week, False, False, 0)
+        self.sess_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0); sc.pack_start(self.sess_box, False, False, 0)
+        bx.pack_start(sc, False, False, 0)
 
-        # System summary strip
-        sys_card = self._make_card(6)
-        st = Gtk.Label(label="БЫСТРЫЙ СТАТУС СИСТЕМЫ")
-        st.set_xalign(0.0)
-        st.get_style_context().add_class("section-title")
-        sys_card.pack_start(st, False, False, 0)
-        self.lbl_sys_strip = Gtk.Label(label="—")
-        self.lbl_sys_strip.set_xalign(0.0)
-        self.lbl_sys_strip.set_line_wrap(True)
-        self.lbl_sys_strip.get_style_context().add_class("muted")
-        sys_card.pack_start(self.lbl_sys_strip, False, False, 0)
-        box.pack_start(sys_card, False, False, 0)
+        yc = self._card(4)
+        yt = Gtk.Label(label="СТАТУС ЖЕЛЕЗА"); yt.set_xalign(0); yt.get_style_context().add_class("sec"); yc.pack_start(yt, False, False, 0)
+        self.l_sys = Gtk.Label(label="—"); self.l_sys.set_xalign(0); self.l_sys.set_line_wrap(True); self.l_sys.get_style_context().add_class("muted")
+        yc.pack_start(self.l_sys, False, False, 0); bx.pack_start(yc, False, False, 0)
         return sw
 
-    def _build_apps_page(self) -> Gtk.Widget:
-        sw, box = self._make_scroll_page()
+    def _pg_apps(self) -> Gtk.Widget:
+        sw, bx = self._scroll()
+        hc = self._card(8); row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        tb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        t1 = Gtk.Label(label="Активность и расход по приложениям"); t1.set_xalign(0); t1.get_style_context().add_class("ctitle")
+        self.l_asub = Gtk.Label(label=""); self.l_asub.set_xalign(0); self.l_asub.get_style_context().add_class("muted")
+        tb.pack_start(t1, False, False, 0); tb.pack_start(self.l_asub, False, False, 0); row.pack_start(tb, True, True, 0)
+        mb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2); mb.get_style_context().add_class("ios-seg-box")
+        self.mbtns: dict[str, Gtk.Button] = {}
+        for k, t in (("pct","% АКБ"),("time","Экран / время"),("wh","Вт·ч / CPU")):
+            b = Gtk.Button(label=t); b.get_style_context().add_class("ios-seg")
+            b.connect("clicked", lambda _w, kk=k: self._sw_met(kk)); mb.pack_start(b, False, False, 0); self.mbtns[k] = b
+        row.pack_end(mb, False, False, 0); hc.pack_start(row, False, False, 0); bx.pack_start(hc, False, False, 0)
 
-        ctrl_card = self._make_card(8)
-        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        t1 = Gtk.Label(label="Потребление по приложениям")
-        t1.set_xalign(0.0)
-        t1.get_style_context().add_class("card-title")
-        self.lbl_apps_subtitle = Gtk.Label(label="Оценка доли расхода по CPU и дисковому I/O за время работы")
-        self.lbl_apps_subtitle.set_xalign(0.0)
-        self.lbl_apps_subtitle.get_style_context().add_class("muted")
-        title_box.pack_start(t1, False, False, 0)
-        title_box.pack_start(self.lbl_apps_subtitle, False, False, 0)
-        row.pack_start(title_box, True, True, 0)
+        lc = self._card(4)
+        hn = Gtk.Label(label="Нажми на приложение для деталей и безопасного завершения процесса"); hn.set_xalign(0); hn.get_style_context().add_class("muted")
+        lc.pack_start(hn, False, False, 0)
+        self.full_apps = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2); lc.pack_start(self.full_apps, False, False, 0)
+        bx.pack_start(lc, False, False, 0)
 
-        metric_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
-        metric_box.get_style_context().add_class("ios-seg-box")
-        self.metric_buttons: dict[str, Gtk.Button] = {}
-        for key, title in (("pct", "% АКБ"), ("wh", "Вт·ч / CPU")):
-            b = Gtk.Button(label=title)
-            b.get_style_context().add_class("ios-seg")
-            b.connect("clicked", lambda _w, k=key: self._switch_metric(k))
-            metric_box.pack_start(b, False, False, 0)
-            self.metric_buttons[key] = b
-        row.pack_end(metric_box, False, False, 0)
-        ctrl_card.pack_start(row, False, False, 0)
-        box.pack_start(ctrl_card, False, False, 0)
-
-        list_card = self._make_card(4)
-        hint = Gtk.Label(label="Нажми на любое приложение, чтобы посмотреть детали (процессы, ОЗУ, I/O, время CPU)")
-        hint.set_xalign(0.0)
-        hint.get_style_context().add_class("muted")
-        hint.set_margin_bottom(4)
-        list_card.pack_start(hint, False, False, 0)
-        self.full_apps_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        list_card.pack_start(self.full_apps_box, False, False, 0)
-        box.pack_start(list_card, False, False, 0)
-
-        # Live RAM top snapshot card
-        ram_card = self._make_card(6)
-        rt = Gtk.Label(label="СЕЙЧАС В ПАМЯТИ (ТОП ПО ОЗУ)")
-        rt.set_xalign(0.0)
-        rt.get_style_context().add_class("section-title")
-        ram_card.pack_start(rt, False, False, 0)
-        self.live_ram_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        ram_card.pack_start(self.live_ram_box, False, False, 0)
-        box.pack_start(ram_card, False, False, 0)
+        rc = self._card(5)
+        rt = Gtk.Label(label="СЕЙЧАС В ПАМЯТИ (ТОП-8 ОЗУ)"); rt.set_xalign(0); rt.get_style_context().add_class("sec"); rc.pack_start(rt, False, False, 0)
+        self.ram_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4); rc.pack_start(self.ram_box, False, False, 0)
+        bx.pack_start(rc, False, False, 0)
         return sw
 
-    def _build_health_page(self) -> Gtk.Widget:
-        sw, box = self._make_scroll_page()
+    def _pg_health(self) -> Gtk.Widget:
+        sw, bx = self._scroll()
+        hc = self._card(10)
+        ht = Gtk.Label(label="СОСТОЯНИЕ АККУМУЛЯТОРА"); ht.set_xalign(0); ht.get_style_context().add_class("sec"); hc.pack_start(ht, False, False, 0)
+        htop = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=18)
+        self.hring = HealthRing(self); htop.pack_start(self.hring, False, False, 0)
+        hm = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4); hm.set_valign(Gtk.Align.CENTER)
+        self.l_hbig = Gtk.Label(label="Максимальная ёмкость: —"); self.l_hbig.set_xalign(0); self.l_hbig.get_style_context().add_class("ctitle")
+        self.l_hmsg = Gtk.Label(label="—"); self.l_hmsg.set_xalign(0); self.l_hmsg.set_line_wrap(True); self.l_hmsg.get_style_context().add_class("fg2")
+        self.l_hcyc = Gtk.Label(label=""); self.l_hcyc.set_xalign(0); self.l_hcyc.get_style_context().add_class("muted")
+        for w in (self.l_hbig, self.l_hmsg, self.l_hcyc): hm.pack_start(w, False, False, 0)
+        htop.pack_start(hm, True, True, 0); hc.pack_start(htop, False, False, 0)
+        self.h_rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL); hc.pack_start(self.h_rows, False, False, 0)
+        bx.pack_start(hc, False, False, 0)
 
-        # iPhone-style Battery Health hero card
-        h_card = self._make_card(10)
-        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
-        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        t_cap = Gtk.Label(label="МАКСИМАЛЬНАЯ ЁМКОСТЬ")
-        t_cap.set_xalign(0.0)
-        t_cap.get_style_context().add_class("section-title")
-        self.lbl_health_big = Gtk.Label(label="—%")
-        self.lbl_health_big.set_xalign(0.0)
-        self.lbl_health_big.get_style_context().add_class("health-pct")
-        self.lbl_health_msg = Gtk.Label(label="—")
-        self.lbl_health_msg.set_xalign(0.0)
-        self.lbl_health_msg.set_line_wrap(True)
-        self.lbl_health_msg.get_style_context().add_class("muted")
-        left.pack_start(t_cap, False, False, 0)
-        left.pack_start(self.lbl_health_big, False, False, 0)
-        left.pack_start(self.lbl_health_msg, False, False, 0)
-        top.pack_start(left, True, True, 0)
-        h_card.pack_start(top, False, False, 0)
+        tc = self._card(5); tt = Gtk.Label(label="ДИНАМИКА ЁМКОСТИ ПО ДНЯМ"); tt.set_xalign(0); tt.get_style_context().add_class("sec")
+        self.hchart = HealthChart(self); tc.pack_start(tt, False, False, 0); tc.pack_start(self.hchart, False, False, 0)
+        bx.pack_start(tc, False, False, 0)
 
-        self.health_rows_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        h_card.pack_start(self.health_rows_box, False, False, 0)
-        box.pack_start(h_card, False, False, 0)
+        self.prof_card = self._card(6)
+        pt = Gtk.Label(label="РЕЖИМ ПИТАНИЯ (POWER PROFILES)"); pt.set_xalign(0); pt.get_style_context().add_class("sec")
+        self.prof_card.pack_start(pt, False, False, 0)
+        pb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2); pb.get_style_context().add_class("ios-seg-box")
+        self.pbtns: dict[str, Gtk.Button] = {}
+        for k, t in (("power-saver","Эконом"),("balanced","Баланс"),("performance","Производительность")):
+            b = Gtk.Button(label=t); b.get_style_context().add_class("ios-seg")
+            b.connect("clicked", lambda _w, kk=k: threading.Thread(target=lambda: (common.set_profile(kk), self._live_work()), daemon=True).start())
+            pb.pack_start(b, True, True, 0); self.pbtns[k] = b
+        self.prof_card.pack_start(pb, False, False, 0); bx.pack_start(self.prof_card, False, False, 0)
 
-        # Degradation chart
-        tr_card = self._make_card(6)
-        tt = Gtk.Label(label="ТРЕНД ЁМКОСТИ ПО ДНЯМ")
-        tt.set_xalign(0.0)
-        tt.get_style_context().add_class("section-title")
-        tr_card.pack_start(tt, False, False, 0)
-        self.health_chart = HealthTrendWidget(self)
-        tr_card.pack_start(self.health_chart, False, False, 0)
-        box.pack_start(tr_card, False, False, 0)
+        oc = self._card(4)
+        ot = Gtk.Label(label="УВЕДОМЛЕНИЯ И ПОВЕДЕНИЕ"); ot.set_xalign(0); ot.get_style_context().add_class("sec"); oc.pack_start(ot, False, False, 0)
+        self.sw_notif = Gtk.Switch(); self.sw_notif.set_active(bool(self.cfg.get("notifications", True)))
+        self.sw_notif.connect("notify::active", self._on_sw_notif)
+        rn = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL); rn.get_style_context().add_class("ios-row")
+        ln = Gtk.Label(label="Уведомления (20%, 80%, dGPU, нагрузка CPU)"); ln.set_xalign(0); rn.pack_start(ln, True, True, 0); rn.pack_end(self.sw_notif, False, False, 0)
+        self.sw_auto = Gtk.Switch(); self.sw_auto.set_active(common.autostart_on())
+        self.sw_auto.connect("notify::active", self._on_sw_auto)
+        ra = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL); ra.get_style_context().add_class("ios-row-last")
+        la = Gtk.Label(label="Автозапуск в трей при входе в Ubuntu"); la.set_xalign(0); ra.pack_start(la, True, True, 0); ra.pack_end(self.sw_auto, False, False, 0)
+        oc.pack_start(rn, False, False, 0); oc.pack_start(ra, False, False, 0); bx.pack_start(oc, False, False, 0)
 
-        # Power profile switcher card
-        self.profile_card = self._make_card(8)
-        pt = Gtk.Label(label="РЕЖИМ ПИТАНИЯ (LINUX POWER PROFILES)")
-        pt.set_xalign(0.0)
-        pt.get_style_context().add_class("section-title")
-        self.profile_card.pack_start(pt, False, False, 0)
-        pbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
-        pbox.get_style_context().add_class("ios-seg-box")
-        self.profile_buttons: dict[str, Gtk.Button] = {}
-        for key, label in (
-            ("power-saver", "Эконом"),
-            ("balanced", "Сбалансированный"),
-            ("performance", "Производительность"),
-        ):
-            b = Gtk.Button(label=label)
-            b.get_style_context().add_class("ios-seg")
-            b.connect("clicked", lambda _w, k=key: self._set_profile(k))
-            pbox.pack_start(b, True, True, 0)
-            self.profile_buttons[key] = b
-        self.profile_card.pack_start(pbox, False, False, 0)
-        box.pack_start(self.profile_card, False, False, 0)
+        sc = self._card(5); sh = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        st = Gtk.Label(label="ДАТЧИКИ ЖЕЛЕЗА И СИСТЕМЫ"); st.get_style_context().add_class("sec")
+        self.b_gpu = Gtk.Button(label="Проверить GPU (nvidia-smi)"); self.b_gpu.get_style_context().add_class("ios-btn")
+        self.b_gpu.connect("clicked", self._check_nv); sh.pack_start(st, False, False, 0); sh.pack_end(self.b_gpu, False, False, 0)
+        sc.pack_start(sh, False, False, 0); self.s_rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL); sc.pack_start(self.s_rows, False, False, 0)
+        bx.pack_start(sc, False, False, 0)
 
-        # Hardware & sensors card
-        s_card = self._make_card(6)
-        sh = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
-        st = Gtk.Label(label="ДАТЧИКИ ЖЕЛЕЗА И СИСТЕМЫ")
-        st.get_style_context().add_class("section-title")
-        self.btn_gpu = Gtk.Button(label="Проверить GPU (nvidia-smi)")
-        self.btn_gpu.get_style_context().add_class("ios-icon-btn")
-        self.btn_gpu.connect("clicked", lambda _w: self._check_nvidia())
-        sh.pack_start(st, False, False, 0)
-        sh.pack_end(self.btn_gpu, False, False, 0)
-        s_card.pack_start(sh, False, False, 0)
-
-        self.sensors_rows_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        s_card.pack_start(self.sensors_rows_box, False, False, 0)
-        box.pack_start(s_card, False, False, 0)
-
-        # Peripheral batteries card (mouse, keyboard, headset if exposed in sysfs)
-        self.periph_card = self._make_card(6)
-        pt2 = Gtk.Label(label="ВНЕШНИЕ УСТРОЙСТВА (SYSFS)")
-        pt2.set_xalign(0.0)
-        pt2.get_style_context().add_class("section-title")
-        self.periph_card.pack_start(pt2, False, False, 0)
-        self.periph_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        self.periph_card.pack_start(self.periph_box, False, False, 0)
-        box.pack_start(self.periph_card, False, False, 0)
+        self.per_card = self._card(4)
+        p2 = Gtk.Label(label="ВНЕШНИЕ БАТАРЕИ (SYSFS)"); p2.set_xalign(0); p2.get_style_context().add_class("sec")
+        self.per_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.per_card.pack_start(p2, False, False, 0); self.per_card.pack_start(self.per_box, False, False, 0)
+        bx.pack_start(self.per_card, False, False, 0)
         return sw
 
-    def _kv_row(self, key_text: str, val_text: str, is_last: bool = False, val_class: str | None = None) -> Gtk.Box:
-        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        row.get_style_context().add_class("ios-row-last" if is_last else "ios-row")
-        lk = Gtk.Label(label=key_text)
-        lk.set_xalign(0.0)
-        lk.get_style_context().add_class("muted")
-        lv = Gtk.Label(label=val_text)
-        lv.set_xalign(1.0)
-        lv.set_line_wrap(True)
-        lv.set_max_width_chars(46)
-        if val_class:
-            lv.get_style_context().add_class(val_class)
-        row.pack_start(lk, False, False, 0)
-        row.pack_end(lv, True, True, 0)
-        return row
+    def _th_lbl(self) -> str: return {"auto":"А","dark":"☾","light":"☀"}.get(self.theme_mode, "А")
+    def _cyc_theme(self, _w: Gtk.Widget) -> None:
+        order = ["auto", "dark", "light"]
+        self.theme_mode = order[(order.index(self.theme_mode) + 1) % 3] if self.theme_mode in order else "auto"
+        self.cfg["theme"] = self.theme_mode; common.save_settings(self.cfg)
+        self.b_th.set_label(self._th_lbl()); self._apply_theme(); self.queue_draw()
 
-    def _sync_segment_styles(self) -> None:
-        for k, b in self.tab_buttons.items():
-            ctx = b.get_style_context()
-            ctx.add_class("active") if k == self.active_tab else ctx.remove_class("active")
-        for k, b in self.range_buttons.items():
-            ctx = b.get_style_context()
-            ctx.add_class("active") if k == self.range_key else ctx.remove_class("active")
-        for k, b in self.metric_buttons.items():
-            ctx = b.get_style_context()
-            ctx.add_class("active") if k == self.app_metric else ctx.remove_class("active")
-
-    def _switch_tab(self, key: str) -> None:
-        self.active_tab = key
-        self.stack.set_visible_child_name(key)
-        self._sync_segment_styles()
-
-    def _switch_range(self, key: str) -> None:
-        self.range_key = key
-        self.settings["range_key"] = key
-        common.save_settings(self.settings)
-        self._sync_segment_styles()
-        threading.Thread(target=self._refresh_history_worker, daemon=True).start()
-
-    def _switch_metric(self, key: str) -> None:
-        self.app_metric = key
-        self.settings["app_metric"] = key
-        common.save_settings(self.settings)
-        self._sync_segment_styles()
-        threading.Thread(target=self._refresh_history_worker, daemon=True).start()
-
-    def _toggle_theme(self, _w: Gtk.Widget) -> None:
-        self.theme_name = "light" if self.theme_name == "dark" else "dark"
-        self.settings["theme"] = self.theme_name
-        common.save_settings(self.settings)
-        self.btn_theme.set_label("☀" if self.theme_name == "dark" else "☾")
-        self._apply_theme()
-        self.hero_pill.queue_draw()
-        self.bat_chart.queue_draw()
-        self.pwr_chart.queue_draw()
-        self.health_chart.queue_draw()
-        self.queue_draw()
-
-    def _set_profile(self, profile: str) -> None:
+    def _toggle_lp(self, _w: Gtk.Widget) -> None:
         def work() -> None:
-            common.set_power_profile(profile)
-            self._refresh_live_worker()
-
-        threading.Thread(target=work, daemon=True).start()
-
-    def _check_nvidia(self) -> None:
-        self.btn_gpu.set_sensitive(False)
-        self.btn_gpu.set_label("Опрос…")
-
-        def work() -> None:
-            res = common.query_nvidia_smi() or "nvidia-smi недоступен или GPU не отвечает"
-            GLib.idle_add(self._on_nvidia_result, res)
-
-        threading.Thread(target=work, daemon=True).start()
-
-    def _on_nvidia_result(self, res: str) -> bool:
-        self.nvidia_info = res
-        self.btn_gpu.set_sensitive(True)
-        self.btn_gpu.set_label("Проверить GPU (nvidia-smi)")
-        self._render_sensors(self.last_sensors)
-        return False
-
-    def _bootstrap_and_refresh(self) -> None:
-        try:
-            conn = common.connect_db()
-            cnt = conn.execute("SELECT COUNT(*) FROM bw_samples").fetchone()[0]
-            app_cnt = conn.execute("SELECT COUNT(*) FROM bw_app_usage").fetchone()[0]
-            conn.close()
-            if cnt < 2:
-                collector.collect_once()
-                time.sleep(1.5)
-                collector.collect_once()
-            elif app_cnt == 0:
-                collector.collect_once()
-        except Exception:
-            pass
-        self._refresh_live_worker()
-        self._refresh_history_worker()
-
-    def _manual_refresh(self) -> None:
-        def work() -> None:
-            try:
-                collector.collect_once()
-            except Exception:
-                pass
-            self._refresh_live_worker()
-            self._refresh_history_worker()
-
-        threading.Thread(target=work, daemon=True).start()
-
-    def _tick_live(self) -> bool:
-        threading.Thread(target=self._refresh_live_worker, daemon=True).start()
-        return True
-
-    def _tick_history(self) -> bool:
-        threading.Thread(target=self._refresh_history_worker, daemon=True).start()
-        return True
-
-    def _refresh_live_worker(self) -> None:
-        bat = common.read_battery_info()
-        sensors = common.read_system_sensors()
-        procs = common.read_proc_snapshot()
-        ram_grouped: dict[str, dict[str, Any]] = {}
-        for pdata in procs.values():
-            app = pdata["app"]
-            g = ram_grouped.get(app)
-            if g is None:
-                ram_grouped[app] = {"app": app, "icon": pdata["icon"], "rss_mb": pdata["rss_mb"], "pids": 1}
+            cur = bool(self.cfg.get("lp_active", False))
+            if not cur:
+                self.cfg["lp_prev_profile"] = common.get_profile()
+                self.cfg["lp_prev_bright"] = common.read_brightness()
+                common.set_profile("power-saver")
+                if (self.cfg["lp_prev_bright"] or 0) > 40: common.set_brightness(40)
+                self.cfg["lp_active"] = True
             else:
-                g["rss_mb"] += pdata["rss_mb"]
-                g["pids"] += 1
-        top_ram = sorted(ram_grouped.values(), key=lambda x: x["rss_mb"], reverse=True)[:8]
-        GLib.idle_add(self._apply_live, bat, sensors, top_ram)
+                common.set_profile(self.cfg.get("lp_prev_profile") or "balanced")
+                if self.cfg.get("lp_prev_bright"): common.set_brightness(int(self.cfg["lp_prev_bright"]))
+                self.cfg["lp_active"] = False
+            common.save_settings(self.cfg)
+            GLib.idle_add(lambda: (self.b_lp.get_style_context().add_class("ios-lp-on") if self.cfg["lp_active"] else self.b_lp.get_style_context().remove_class("ios-lp-on"), False)[1])
+            self._live_work()
+        threading.Thread(target=work, daemon=True).start()
 
-    def _apply_live(self, bat: dict[str, Any], sensors: dict[str, Any], top_ram: list[dict[str, Any]]) -> bool:
-        self.last_bat = bat
-        self.last_sensors = sensors
+    def _on_sw_notif(self, sw: Gtk.Switch, _p: Any) -> None:
+        if self.syncing_sw: return
+        self.cfg["notifications"] = sw.get_active(); common.save_settings(self.cfg)
+    def _on_sw_auto(self, sw: Gtk.Switch, _p: Any) -> None:
+        if self.syncing_sw: return
+        common.set_autostart(sw.get_active())
 
+    def _sync_segs(self) -> None:
+        for k, b in self.tbtns.items(): b.get_style_context().add_class("active") if k == self.tab else b.get_style_context().remove_class("active")
+        for k, b in self.rbtns.items(): b.get_style_context().add_class("active") if k == self.rk else b.get_style_context().remove_class("active")
+        for k, b in self.mbtns.items(): b.get_style_context().add_class("active") if k == self.metric else b.get_style_context().remove_class("active")
+    def _sw_tab(self, k: str) -> None: self.tab = k; self.stack.set_visible_child_name(k); self._sync_segs()
+    def _sw_rk(self, k: str) -> None:
+        self.rk = k; self.cfg["range_key"] = k; common.save_settings(self.cfg); self._sync_segs()
+        threading.Thread(target=self._hist_work, daemon=True).start()
+    def _sw_met(self, k: str) -> None:
+        self.metric = k; self.cfg["app_metric"] = k; common.save_settings(self.cfg); self._sync_segs()
+        threading.Thread(target=self._hist_work, daemon=True).start()
+
+    def _check_nv(self, _w: Gtk.Widget) -> None:
+        self.b_gpu.set_sensitive(False); self.b_gpu.set_label("Опрос…")
+        def work() -> None:
+            r = common.query_nvidia() or "nvidia-smi недоступен / GPU спит"
+            GLib.idle_add(lambda: (setattr(self, "nv_info", r), self.b_gpu.set_sensitive(True),
+                                   self.b_gpu.set_label("Проверить GPU (nvidia-smi)"), self._render_sns(self.last_sns), False)[4])
+        threading.Thread(target=work, daemon=True).start()
+
+    def _bootstrap(self) -> None:
+        try:
+            con = common.connect_db(); c = con.execute("SELECT COUNT(*) FROM bw_samples").fetchone()[0]; con.close()
+            if c < 2: collector.collect_once(); time.sleep(1.5); collector.collect_once()
+        except Exception: pass
+        self._live_work(); self._hist_work()
+
+    def _manual_ref(self) -> None:
+        threading.Thread(target=lambda: (collector.collect_once(), self._live_work(), self._hist_work()), daemon=True).start()
+
+    def _live_work(self) -> None:
+        bat, sns, pr = common.read_battery(), common.read_sensors(), common.read_procs()
+        est: dict[str, Any] = {}
+        try:
+            con = common.connect_db(); est = common.compute_estimates(bat, con, int(time.time())); con.close()
+        except Exception: pass
+        rg: dict[str, dict[str, Any]] = {}
+        for pd in pr.values():
+            g = rg.setdefault(pd["app"], {"app": pd["app"], "icon": pd["icon"], "rss": 0.0, "n": 0})
+            g["rss"] += pd["rss_mb"]; g["n"] += 1
+        top_ram = sorted(rg.values(), key=lambda x: x["rss"], reverse=True)[:8]
+        GLib.idle_add(self._apply_live, bat, sns, est, top_ram)
+
+    def _apply_live(self, bat: dict[str, Any], sns: dict[str, Any], est: dict[str, Any], ram: list[dict[str, Any]]) -> bool:
+        self.last_bat, self.last_sns, self.last_est = bat, sns, est
         if bat["present"]:
-            pct = bat["percent"]
-            status = bat["status"]
-            self.hero_pill.update_state(pct, status)
-            self.lbl_hero_pct.set_text(f"{pct:.0f}%")
-
-            if status == "Charging":
-                eta = f" • до 100%: ~{common.format_duration(bat['time_to_full_min'])}" if bat["time_to_full_min"] else ""
-                self.lbl_hero_status.set_text(f"⚡ Заряжается{eta}")
-            elif status == "Discharging":
-                eta = f" • осталось: ~{common.format_duration(bat['time_to_empty_min'])}" if bat["time_to_empty_min"] else ""
-                self.lbl_hero_status.set_text(f"От аккумулятора{eta}")
-            elif status == "Full":
-                self.lbl_hero_status.set_text("Полностью заряжена (от сети)")
-            else:
-                ac_txt = "от сети" if bat["ac_online"] else "неизвестно"
-                self.lbl_hero_status.set_text(f"{status} ({ac_txt})")
-
-            self.pill_labels["power"].set_text(f"{bat['power_w']:.1f} Вт")
-            self.pill_labels["voltage"].set_text(f"{bat['voltage_v']:.2f} В" if bat["voltage_v"] else "—")
-            self.pill_labels["current"].set_text(f"{bat['current_a']:.2f} А" if bat["current_a"] else "—")
-            self.pill_labels["temp"].set_text(f"{bat['temp_c']:.1f} °C" if bat["temp_c"] is not None else "Н/Д")
-            if bat["energy_wh"] is not None and bat["full_wh"] is not None:
-                self.pill_labels["energy"].set_text(f"{bat['energy_wh']:.1f}/{bat['full_wh']:.1f}")
-            else:
-                self.pill_labels["energy"].set_text("—")
-
-            if bat["health_pct"] is not None:
-                hp = bat["health_pct"]
-                self.lbl_hero_health.set_text(f"{hp:.1f}%")
-                ctx = self.lbl_hero_health.get_style_context()
-                for c in ("val-green", "val-orange", "val-red"):
-                    ctx.remove_class(c)
-                ctx.add_class("val-green" if hp >= 85 else ("val-orange" if hp >= 70 else "val-red"))
-            self.lbl_hero_cycles.set_text(f"Циклы: {bat['cycle_count']}" if bat["cycle_count"] is not None else "Циклы: Н/Д")
-
-            # Tray title
-            if self.indicator is not None:
-                prefix = "⚡" if status == "Charging" else ""
-                try:
-                    self.indicator.set_label(f"{prefix}{pct:.0f}% • {bat['power_w']:.1f}W", "100% • 99.9W")
-                except Exception:
-                    pass
+            self.pill.set_st(bat["percent"], bat["status"])
+            self.l_pct.set_text(f"{bat['percent']:.0f}%")
+            if bat["status"] == "Charging": self.l_st.set_text("⚡ Идёт зарядка")
+            elif bat["status"] == "Discharging": self.l_st.set_text("От аккумулятора")
+            else: self.l_st.set_text("От сети • полная" if bat["status"] == "Full" else bat["status"])
+            hp = bat.get("health_pct")
+            if hp is not None:
+                self.l_chip.set_text(f"Ёмкость {hp:.0f}%" + (f" • {bat['cycle_count']} ц." if bat.get("cycle_count") is not None else ""))
+                cc = self.l_chip.get_style_context()
+                for c in ("chip-g", "chip-o", "chip-b"): cc.remove_class(c)
+                cc.add_class("chip-g" if hp >= 85 else "chip-o")
+            self.plbl["p"].set_text(f"{bat['power_w']:.1f} Вт")
+            self.plbl["v"].set_text(f"{bat['voltage_v']:.2f} В" if bat["voltage_v"] else "—")
+            self.plbl["a"].set_text(f"{bat['current_a']:.2f} А" if bat["current_a"] else "—")
+            self.plbl["t"].set_text(f"{bat['temp_c']:.1f}°C" if bat["temp_c"] is not None else "Н/Д")
+            self.plbl["e"].set_text(f"{bat['energy_wh']:.1f}/{bat['full_wh']:.1f}" if bat["energy_wh"] is not None and bat["full_wh"] else "—")
+            self._apply_estimates(est, bat)
+            if self.ind:
+                lbl_t = f"{'⚡' if bat['status']=='Charging' else ''}{bat['percent']:.0f}%"
+                if est.get("tray_eta"): lbl_t += f" · {est['tray_eta']}"
+                try: self.ind.set_label(lbl_t, "⚡100% · до 100% 99м")
+                except Exception: pass
+                if self.tm_eta:
+                    et = f"{est.get('title','')}: {common.fmt_dur(est['eta_min'])}" if est.get("eta_min") else est.get("title", "—")
+                    self.tm_eta.set_label(f"{et} ({bat['power_w']:.1f} Вт)")
+                if self.tm_end:
+                    em = est.get("end_now") or est.get("end_hist")
+                    self.tm_end.set_label(f"Ресурс 100%→0%: ~{common.fmt_dur(em)}" if em else "Ресурс 100%→0%: накапливается")
         else:
-            self.lbl_hero_pct.set_text("Н/Д")
-            self.lbl_hero_status.set_text("Аккумулятор не обнаружен в /sys/class/power_supply")
+            self.l_pct.set_text("Н/Д"); self.l_st.set_text("Аккумулятор не найден")
 
-        # Quick system strip
-        freq_s = f"{sensors['cpu_freq_ghz']:.2f} ГГц" if sensors.get("cpu_freq_ghz") else "—"
-        br_s = f"{sensors['brightness_pct']}%" if sensors.get("brightness_pct") is not None else "—"
-        prof_map = {"power-saver": "Эконом", "balanced": "Баланс", "performance": "Произв."}
-        prof_s = prof_map.get(sensors.get("power_profile") or "", "—")
-        self.lbl_sys_strip.set_text(
-            f"CPU: {freq_s} (load {sensors['load1']:.2f})   •   "
-            f"ОЗУ: {sensors['mem_used_gb']:.1f}/{sensors['mem_total_gb']:.1f} ГБ   •   "
-            f"Яркость: {br_s}   •   "
-            f"Профиль: {prof_s}   •   "
-            f"GPU: {sensors['gpu_state']}"
-        )
+        tips = []
+        dis = (bat.get("status") == "Discharging" and not bat.get("ac_online"))
+        if dis and (sns.get("bright") or 0) >= 80: tips.append(f"• Яркость {sns['bright']}% от АКБ — снижение до 40–50% заметно продлит работу.")
+        if dis and sns.get("profile") == "performance": tips.append("• Активен профиль «Производительность» от батареи — выгоднее «Эконом».")
+        if dis and sns.get("dgpu_on"): tips.append("• NVIDIA dGPU не в D3cold — может потреблять лишние 5–15 Вт.")
+        if bat.get("health_pct") is not None and bat["health_pct"] < 75: tips.append(f"• Заметный износ аккумулятора ({bat['health_pct']:.1f}% макс. ёмкости).")
+        if self.last_sleep and self.last_sleep[0]["dph"] >= 2.0: tips.append(f"• Во сне ушло {self.last_sleep[0]['dph']:.1f}%/ч — проверь wake-устройства / s2idle.")
+        if tips:
+            self._clr(self.ins_box)
+            for t in tips:
+                lb = Gtk.Label(label=t); lb.set_xalign(0); lb.set_line_wrap(True); lb.get_style_context().add_class("vo" if ("NVIDIA" in t or "износ" in t) else "fg2")
+                self.ins_box.pack_start(lb, False, False, 0)
+            self.ins_box.show_all(); self.ins_card.show()
+        else: self.ins_card.hide()
 
-        self._render_health_card(bat)
-        self._render_sensors(sensors)
-        self._render_peripherals(bat.get("peripherals", []))
-        self._render_live_ram(top_ram)
+        fr = f"{sns['cpu_ghz']:.2f} ГГц" if sns.get("cpu_ghz") else "—"
+        br = f"{sns['bright']}%" if sns.get("bright") is not None else "—"
+        self.l_sys.set_text(f"CPU: {fr}  •  ОЗУ: {sns['mem_u']:.1f}/{sns['mem_t']:.1f} ГБ  •  Экран: {br}, {sns['hz']}  •  PRIME: {sns['prime']}  •  auto-cpufreq: {sns['autocpu']}  •  {sns['gpu']}")
+        self._render_health(bat); self._render_sns(sns); self._render_per(bat.get("peripherals", [])); self._render_ram(ram)
         return False
 
-    def _clear_box(self, box: Gtk.Box) -> None:
-        for ch in box.get_children():
-            box.remove(ch)
+    def _apply_estimates(self, e: dict[str, Any], b: dict[str, Any]) -> None:
+        if not e: return
+        self.l_eta_t.set_text(e["title"])
+        ec = self.l_eta.get_style_context()
+        for c in ("vg", "vb", "vo", "vr"): ec.remove_class(c)
+        if e["kind"] == "dis" and e["eta_min"] is not None:
+            self.l_eta.set_text(f"~{common.fmt_dur(e['eta_min'])}")
+            ec.add_class("vr" if e["eta_min"] <= 35 else ("vo" if e["eta_min"] <= 90 else "vg"))
+        elif e["kind"] == "chg" and e["eta_min"] is not None:
+            self.l_eta.set_text(f"~{common.fmt_dur(e['eta_min'])}")
+            ec.add_class("vg")
+        elif e["kind"] == "full":
+            self.l_eta.set_text("100%")
+            ec.add_class("vg")
+        else:
+            self.l_eta.set_text("От сети" if b.get("ac_online") else "Расчёт…")
+        self.l_eta_s.set_text(e.get("eta_sub", ""))
+        self.l_eta_2.set_text(e.get("sec_lbl", ""))
 
-    def _render_health_card(self, bat: dict[str, Any]) -> None:
-        hp = bat.get("health_pct")
+        # Endurance cards
+        en_now, en_hist, en_80 = e.get("end_now"), e.get("end_hist"), e.get("end_80")
+        self.ev["now"][0].set_text(f"~{common.fmt_dur(en_now)}" if en_now else "От сети")
+        self.ev["now"][1].set_text(f"при {e['smooth_w']:.1f} Вт" if en_now else "работает от кабеля")
+        self.ev["hist"][0].set_text(f"~{common.fmt_dur(en_hist)}" if en_hist else "Сбор…")
+        self.ev["hist"][1].set_text(f"ср. {e['hist_w']:.1f} Вт ({e['hist_n']} зам.)" if e.get("hist_w") else "нужны замеры от АКБ")
+        self.ev["safe"][0].set_text(f"~{common.fmt_dur(en_80)}" if en_80 else "—")
+        self.ev["safe"][1].set_text("реальный запас без 0%" if en_80 else "появится при расчёте")
+        self.end_strip.set_vals(en_now or en_hist, en_hist)
+
+        bms = [f"{int(w)} Вт: {common.fmt_dur(m)}" for w, m in e.get("bmarks", []) if m]
+        if e.get("end_act"): bms.insert(0, f"Активный экран ({e['act_w']:.1f} Вт): ~{common.fmt_dur(e['end_act'])}")
+        self.l_bm.set_text("Ориентиры по мощности (100%→0%):  " + "  •  ".join(bms) if bms else "")
+
+        lc = e.get("last_charge")
+        if lc:
+            dt = datetime.fromtimestamp(lc["ts"])
+            day_s = "сегодня" if dt.date() == datetime.now().date() else dt.strftime("%d.%m")
+            self.l_lc.set_text(f"Посл. зарядка: до {lc['pct']:.0f}% ({day_s}, {dt.strftime('%H:%M')})")
+        else:
+            self.l_lc.set_text("")
+
+    def _render_health(self, b: dict[str, Any]) -> None:
+        hp = b.get("health_pct")
+        self.hring.set_pct(hp)
         if hp is not None:
-            self.lbl_health_big.set_text(f"{hp:.1f}%")
-            ctx = self.lbl_health_big.get_style_context()
-            for c in ("val-green", "val-orange", "val-red"):
-                ctx.remove_class(c)
-            if hp >= 85:
-                ctx.add_class("val-green")
-                msg = "Отличное состояние. Аккумулятор держит нормальную пиковую производительность."
-            elif hp >= 70:
-                ctx.add_class("val-orange")
-                msg = "Умеренный износ. Автономность заметно ниже новой батареи, но работать ещё можно."
-            else:
-                ctx.add_class("val-red")
-                msg = "Сильный износ. Стоит задуматься о замене аккумулятора."
-            self.lbl_health_msg.set_text(msg)
-        else:
-            self.lbl_health_big.set_text("—%")
-            self.lbl_health_msg.set_text("Недостаточно данных из драйвера батареи.")
-
-        self._clear_box(self.health_rows_box)
-        rows = [
-            ("Текущая полная ёмкость", f"{bat['full_wh']:.2f} Вт·ч" + (f" ({bat['full_mah']:.0f} мА·ч)" if bat.get("full_mah") else "") if bat.get("full_wh") else "—"),
-            ("Паспортная (заводская) ёмкость", f"{bat['design_wh']:.2f} Вт·ч" + (f" ({bat['design_mah']:.0f} мА·ч)" if bat.get("design_mah") else "") if bat.get("design_wh") else "—"),
-            ("Износ батареи", f"{bat['wear_pct']:.1f}%" if bat.get("wear_pct") is not None else "—"),
-            ("Циклы перезарядки", str(bat["cycle_count"]) if bat.get("cycle_count") is not None else "Не передаётся контроллером"),
-            ("Лимит заряда (BIOS/EC)", f"{bat['charge_control_end']}%" if bat.get("charge_control_end") is not None else "100% / не задан"),
-            ("Устройство / Производитель", f"{bat.get('name', '—')} • {bat.get('manufacturer', '—')}"),
-            ("Модель / Технология", f"{bat.get('model', '—')} • {bat.get('technology', '—')}"),
-            ("Серийный номер", str(bat.get("serial", "—"))),
-        ]
-        for idx, (k, v) in enumerate(rows):
-            self.health_rows_box.pack_start(self._kv_row(k, v, idx == len(rows) - 1), False, False, 0)
-        self.health_rows_box.show_all()
-
-    def _render_sensors(self, sensors: dict[str, Any]) -> None:
-        prof = sensors.get("power_profile")
-        if prof is None:
-            self.profile_card.hide()
-        else:
-            self.profile_card.show()
-            for k, b in self.profile_buttons.items():
-                ctx = b.get_style_context()
-                ctx.add_class("active") if k == prof else ctx.remove_class("active")
-
-        self._clear_box(self.sensors_rows_box)
-        items: list[tuple[str, str, str | None]] = [
-            ("Графика (пассивно)", sensors.get("gpu_state", "—"), None),
-        ]
-        if self.nvidia_info:
-            items.append(("NVIDIA (nvidia-smi)", self.nvidia_info, "val-green"))
-        items.extend(
-            [
-                ("CPU (ядра / частота)", f"{sensors.get('cpu_count', '—')} пот. • {sensors['cpu_freq_ghz']:.2f} ГГц" if sensors.get("cpu_freq_ghz") else f"{sensors.get('cpu_count', '—')} пот.", None),
-                ("Нагрузка (1м / 5м)", f"{sensors.get('load1', 0):.2f} / {sensors.get('load5', 0):.2f}", None),
-                ("Оперативная память", f"{sensors.get('mem_used_gb', 0):.1f} / {sensors.get('mem_total_gb', 0):.1f} ГБ", None),
-                ("Диск /", f"{sensors.get('disk_used_gb', 0):.1f} / {sensors.get('disk_total_gb', 0):.1f} ГБ", None),
-                ("Яркость экрана", f"{sensors['brightness_pct']}%" if sensors.get("brightness_pct") is not None else "Н/Д", None),
-                ("Ядро Linux / Аптайм", f"{sensors.get('kernel', '—')} • {common.format_duration(sensors.get('uptime_min'))}", None),
-            ]
-        )
-        for th in sensors.get("thermals", []):
-            tc = th["temp_c"]
-            cls = "val-red" if tc >= 85 else ("val-orange" if tc >= 70 else "val-green")
-            items.append((th["label"], f"{tc:.1f} °C", cls))
-
-        for idx, (k, v, cls) in enumerate(items):
-            self.sensors_rows_box.pack_start(self._kv_row(k, v, idx == len(items) - 1, cls), False, False, 0)
-        self.sensors_rows_box.show_all()
-
-    def _render_peripherals(self, devices: list[dict[str, Any]]) -> None:
-        if not devices:
-            self.periph_card.hide()
-            return
-        self.periph_card.show()
-        self._clear_box(self.periph_box)
-        for idx, d in enumerate(devices):
-            self.periph_box.pack_start(
-                self._kv_row(d["name"], f"{d['percent']}% ({d['status']})", idx == len(devices) - 1),
-                False,
-                False,
-                0,
+            self.l_hbig.set_text(f"Максимальная ёмкость: {hp:.1f}%")
+            self.l_hmsg.set_text(
+                "Отличное состояние аккумулятора — держит заряд близко к заводскому уровню." if hp >= 85
+                else ("Умеренный естественный износ — батарея остаётся рабочей." if hp >= 70
+                      else "Сильный износ — заметно сократилась автономность, стоит рассмотреть замену.")
             )
-        self.periph_box.show_all()
+        self.l_hcyc.set_text(f"Циклы перезарядки: {b['cycle_count']}" if b.get("cycle_count") is not None else "Контроллер не передаёт число циклов")
+        self._clr(self.h_rows)
+        rs = [
+            ("Текущая полная ёмкость", f"{b['full_wh']:.2f} Вт·ч" + (f" ({b['full_mah']:.0f} мА·ч)" if b.get("full_mah") else "") if b.get("full_wh") else "—"),
+            ("Заводская ёмкость", f"{b['design_wh']:.2f} Вт·ч" + (f" ({b['design_mah']:.0f} мА·ч)" if b.get("design_mah") else "") if b.get("design_wh") else "—"),
+            ("Износ", f"{b['wear_pct']:.1f}%" if b.get("wear_pct") is not None else "—"),
+            ("Лимит заряда (EC)", f"{b['limit_end']}%" if b.get("limit_end") is not None else "100% / не задан"),
+            ("Производитель / Модель", f"{b.get('mfg','—')} • {b.get('model','—')}"),
+            ("Технология / Серийник", f"{b.get('tech','—')} • {b.get('serial','—')}"),
+        ]
+        for i, (k, v) in enumerate(rs): self.h_rows.pack_start(self._kv(k, v, i == len(rs)-1), False, False, 0)
+        self.h_rows.show_all()
 
-    def _render_live_ram(self, top_ram: list[dict[str, Any]]) -> None:
-        self._clear_box(self.live_ram_box)
-        max_rss = max([r["rss_mb"] for r in top_ram], default=1.0)
-        for r in top_ram:
-            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-            row.set_margin_top(2)
-            row.set_margin_bottom(2)
-            badge = AppBadgeWidget(r["app"], r["icon"], 28)
-            row.pack_start(badge, False, False, 0)
-            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
-            head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
-            ln = Gtk.Label(label=f"{r['app']} ({r['pids']} proc)")
-            ln.set_xalign(0.0)
-            lv = Gtk.Label(label=f"{r['rss_mb']:.0f} МБ")
-            lv.get_style_context().add_class("muted")
-            head.pack_start(ln, True, True, 0)
-            head.pack_end(lv, False, False, 0)
-            col.pack_start(head, False, False, 0)
-            col.pack_start(RoundedBarWidget(self, r["rss_mb"] / max(1.0, max_rss), "purple"), False, False, 0)
-            row.pack_start(col, True, True, 0)
-            self.live_ram_box.pack_start(row, False, False, 0)
-        self.live_ram_box.show_all()
-
-    def _refresh_history_worker(self) -> None:
-        now_i = int(time.time())
-        span = 86400 if self.range_key == "24h" else 10 * 86400
-        since = now_i - span
-
-        conn = common.connect_db()
-        try:
-            raw_samples = conn.execute(
-                "SELECT ts, percent, status, ac_online, power_w FROM bw_samples WHERE ts >= ? ORDER BY ts ASC",
-                (since,),
-            ).fetchall()
-
-            points = [
-                {
-                    "ts": int(r["ts"]),
-                    "percent": float(r["percent"]),
-                    "charging": r["status"] == "Charging" or int(r["ac_online"] or 0) == 1,
-                    "power_w": float(r["power_w"] or 0.0),
-                }
-                for r in raw_samples
-            ]
-            # Downsample gently for crisp fast rendering
-            if len(points) > 260:
-                step = len(points) / 260.0
-                points = [points[int(i * step)] for i in range(260)]
-
-            # Activity buckets
-            n_buckets = 24 if self.range_key == "24h" else 10
-            b_size = span / n_buckets
-            buckets: list[dict[str, Any]] = []
-            for i in range(n_buckets):
-                bs = since + i * b_size
-                be = bs + b_size
-                vals = [float(r["power_w"] or 0.0) for r in raw_samples if bs <= int(r["ts"]) < be]
-                lbl = datetime.fromtimestamp(bs).strftime("%H:%M" if self.range_key == "24h" else "%d.%m")
-                buckets.append({"label": lbl, "avg_w": (sum(vals) / len(vals)) if vals else 0.0, "has_data": bool(vals)})
-
-            # Per-app battery share (prefer discharging intervals)
-            dis_count = conn.execute(
-                "SELECT COUNT(*) FROM bw_app_usage WHERE ts >= ? AND is_discharging = 1",
-                (since,),
-            ).fetchone()[0]
-            mode_dis = dis_count >= 1
-            where_extra = "AND is_discharging = 1" if mode_dis else ""
-            raw_apps = conn.execute(
-                f"""
-                SELECT
-                    app_name,
-                    MAX(icon_name) AS icon_name,
-                    SUM(cpu_sec) AS cpu_sec,
-                    SUM(io_mb) AS io_mb,
-                    AVG(rss_mb) AS avg_rss,
-                    MAX(pid_count) AS max_pids,
-                    SUM(score) AS score,
-                    SUM(est_wh) AS est_wh,
-                    MAX(ts) AS last_ts
-                FROM bw_app_usage
-                WHERE ts >= ? {where_extra}
-                GROUP BY app_name
-                ORDER BY {"est_wh DESC, score DESC" if mode_dis else "score DESC"}
-                LIMIT 20
-                """,
-                (since,),
-            ).fetchall()
-
-            total_wh = sum(float(r["est_wh"] or 0.0) for r in raw_apps)
-            total_score = sum(float(r["score"] or 0.0) for r in raw_apps)
-            apps_list = []
-            for r in raw_apps:
-                wh = float(r["est_wh"] or 0.0)
-                sc = float(r["score"] or 0.0)
-                if mode_dis and total_wh > 1e-6:
-                    share = (wh / total_wh) * 100.0
-                elif total_score > 1e-6:
-                    share = (sc / total_score) * 100.0
-                else:
-                    share = 0.0
-                apps_list.append(
-                    {
-                        "app_name": str(r["app_name"]),
-                        "icon_name": str(r["icon_name"] or ""),
-                        "cpu_sec": float(r["cpu_sec"] or 0.0),
-                        "io_mb": float(r["io_mb"] or 0.0),
-                        "avg_rss": float(r["avg_rss"] or 0.0),
-                        "max_pids": int(r["max_pids"] or 1),
-                        "est_wh": wh,
-                        "share_pct": share,
-                        "last_ts": int(r["last_ts"] or 0),
-                    }
-                )
-
-            health_rows = [
-                {"day": str(r["day"]), "health_pct": float(r["health_pct"])}
-                for r in conn.execute("SELECT day, health_pct FROM bw_health_daily ORDER BY day ASC LIMIT 120").fetchall()
-            ]
-        finally:
-            conn.close()
-
-        GLib.idle_add(self._apply_history, points, buckets, apps_list, mode_dis, total_wh, health_rows)
-
-    def _apply_history(
-        self,
-        points: list[dict[str, Any]],
-        buckets: list[dict[str, Any]],
-        apps_list: list[dict[str, Any]],
-        mode_dis: bool,
-        total_wh: float,
-        health_rows: list[dict[str, Any]],
-    ) -> bool:
-        self.bat_chart.set_data(points, self.range_key)
-        self.pwr_chart.set_data(buckets, self.range_key)
-        self.health_chart.set_data(health_rows)
-
-        period_txt = "за 24 часа" if self.range_key == "24h" else "за 10 дней"
-        if not apps_list:
-            src_txt = f"Собираю статистику процессов {period_txt} — подожди 1–2 минуты или нажми ↻"
-        elif mode_dis:
-            src_txt = f"Оценка расхода от АКБ {period_txt} (всего учтено ~{total_wh:.2f} Вт·ч, по CPU/IO)"
+    def _render_sns(self, s: dict[str, Any]) -> None:
+        if not s: return
+        pr = s.get("profile")
+        if pr is None: self.prof_card.hide()
         else:
-            src_txt = f"Ноутбук был преимущественно от сети {period_txt} — показана доля нагрузки (CPU/IO)"
-        self.lbl_preview_source.set_text(src_txt)
-        self.lbl_apps_subtitle.set_text(src_txt)
+            self.prof_card.show()
+            for k, b in self.pbtns.items(): b.get_style_context().add_class("active") if k == pr else b.get_style_context().remove_class("active")
+        self._clr(self.s_rows)
+        items: list[tuple[str, str, str | None]] = [("Графика (пассивно)", s["gpu"], "vo" if s["dgpu_on"] else None)]
+        if self.nv_info: items.append(("NVIDIA (nvidia-smi)", self.nv_info, "vg"))
+        items.extend([
+            ("PRIME / auto-cpufreq", f"{s['prime']} • {s['autocpu']}", None),
+            ("Экран (яркость / частота)", f"{s['bright'] if s['bright'] is not None else '—'}% • {s['hz']}", None),
+            ("CPU", f"{s['cpus']} пот. • {s['cpu_ghz']:.2f} ГГц" if s.get("cpu_ghz") else f"{s['cpus']} пот.", None),
+            ("Load avg (1м / 5м)", f"{s['load1']:.2f} / {s['load5']:.2f}", None),
+            ("ОЗУ / Диск /", f"{s['mem_u']:.1f}/{s['mem_t']:.1f} ГБ  •  {s['disk_u']:.0f}/{s['disk_t']:.0f} ГБ", None),
+            ("Ядро / Аптайм", f"{s['kernel']} • {common.fmt_dur(s['uptime_m'])}", None),
+        ])
+        for f in s.get("fans", []): items.append((f["label"], f"{f['rpm']} RPM", None))
+        for th in s.get("thermals", []):
+            tc = th["temp_c"]; items.append((th["label"], f"{tc:.1f} °C", "vr" if tc >= 85 else ("vo" if tc >= 70 else "vg")))
+        for i, (k, v, c) in enumerate(items): self.s_rows.pack_start(self._kv(k, v, i == len(items)-1, c), False, False, 0)
+        self.s_rows.show_all()
 
-        self._populate_apps_list(self.overview_apps_box, apps_list[:5], mode_dis)
-        self._populate_apps_list(self.full_apps_box, apps_list, mode_dis)
+    def _render_per(self, devs: list[dict[str, Any]]) -> None:
+        if not devs: self.per_card.hide(); return
+        self.per_card.show(); self._clr(self.per_box)
+        for i, d in enumerate(devs): self.per_box.pack_start(self._kv(d["name"], f"{d['percent']}% ({d['status']})", i == len(devs)-1), False, False, 0)
+        self.per_box.show_all()
+
+    def _render_ram(self, ram: list[dict[str, Any]]) -> None:
+        self._clr(self.ram_box); mx = max([x["rss"] for x in ram], default=1.0)
+        for x in ram:
+            r = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            r.pack_start(Badge(x["app"], x["icon"], 28), False, False, 0)
+            c = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            h = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+            ln = Gtk.Label(label=f"{x['app']} ({x['n']})"); ln.set_xalign(0)
+            lv = Gtk.Label(label=f"{x['rss']:.0f} МБ"); lv.get_style_context().add_class("muted")
+            h.pack_start(ln, True, True, 0); h.pack_end(lv, False, False, 0)
+            c.pack_start(h, False, False, 0); c.pack_start(Bar(self, x["rss"]/max(1.0, mx), "purple"), False, False, 0)
+            r.pack_start(c, True, True, 0); self.ram_box.pack_start(r, False, False, 0)
+        self.ram_box.show_all()
+
+    def _hist_work(self) -> None:
+        now_i = int(time.time()); span = 86400 if self.rk == "24h" else 10*86400; since = now_i - span
+        con = common.connect_db()
+        try:
+            rs = con.execute("SELECT ts, percent, status, ac_online, power_w, screen_on FROM bw_samples WHERE ts>=? ORDER BY ts ASC", (since,)).fetchall()
+            pts = [{"ts": int(r[0]), "pct": float(r[1]), "chg": r[2]=="Charging" or int(r[3] or 0)==1,
+                    "w": float(r[4] or 0), "scr": r[5]} for r in rs]
+            if len(pts) > 260: stp = len(pts)/260; pts = [pts[int(i*stp)] for i in range(260)]
+            nb = 24 if self.rk == "24h" else 10
+            scr = common.compute_screen_activity(con, since, now_i, nb, self.rk)
+            dis_n = con.execute("SELECT COUNT(*) FROM bw_app_usage WHERE ts>=? AND is_discharging=1", (since,)).fetchone()[0]
+            md = dis_n >= 1
+            ra = con.execute(
+                f"SELECT app_name, MAX(icon_name), SUM(cpu_sec), SUM(io_mb), AVG(rss_mb), MAX(pid_count), "
+                f"SUM(score), SUM(est_wh), MAX(ts), "
+                f"SUM(CASE WHEN screen_on=1 AND (cpu_sec>=0.05 OR io_mb>=0.2 OR app_name='Экран (подсветка)') THEN dt_sec ELSE 0 END) "
+                f"FROM bw_app_usage WHERE ts>=? {'AND is_discharging=1' if md else ''} GROUP BY app_name "
+                f"ORDER BY {'SUM(est_wh) DESC, SUM(score) DESC' if md else 'SUM(score) DESC'} LIMIT 20", (since,)
+            ).fetchall()
+            tw = sum(float(r[7] or 0) for r in ra); ts_ = sum(float(r[6] or 0) for r in ra)
+            apps = [{"name": str(r[0]), "icon": str(r[1] or ""), "cpu": float(r[2] or 0), "io": float(r[3] or 0),
+                     "rss": float(r[4] or 0), "pids": int(r[5] or 0), "wh": float(r[7] or 0),
+                     "act_m": (scr["on_m"] if str(r[0]) == "Экран (подсветка)" else float(r[9] or 0) / 60.0),
+                     "sh": (float(r[7] or 0)/tw*100 if (md and tw>1e-6) else (float(r[6] or 0)/ts_*100 if ts_>1e-6 else 0.0)),
+                     "ts": int(r[8] or 0)} for r in ra]
+            hr = [{"day": str(r[0]), "h": float(r[1])} for r in con.execute("SELECT day, health_pct FROM bw_health_daily ORDER BY day ASC LIMIT 120").fetchall()]
+            sess = common.discharge_sessions(con)
+            wk = common.weekly_compare(con, now_i)
+            slp = [{"t0": int(r[0]), "dur": float(r[1]), "dr": float(r[2]), "dph": float(r[3])}
+                   for r in con.execute("SELECT start_ts, duration_min, drain_pct, drain_pct_per_h FROM bw_sleep_events ORDER BY end_ts DESC LIMIT 4").fetchall()]
+        finally: con.close()
+        GLib.idle_add(self._apply_hist, pts, scr, apps, md, tw, hr, sess, wk, slp)
+
+    def _apply_hist(self, pts, scr, apps, md, tw, hr, sess, wk, slp) -> bool:
+        self.last_sleep, self.last_scr = slp, scr
+        self.lchart.set_data(pts, self.rk)
+        self.achart.set_data(scr["buckets"], self.rk)
+        self.hchart.set_data(hr)
+
+        if scr["has_data"]:
+            self.l_son.set_text(common.fmt_dur(scr["on_m"]))
+            self.l_son_s.set_text(f"от АКБ: {common.fmt_dur(scr['on_bat_m'])}  •  от сети: {common.fmt_dur(scr['on_ac_m'])}")
+            self.l_soff.set_text(common.fmt_dur(scr["off_m"] + scr["sleep_m"]))
+            self.l_soff_s.set_text(f"экран выкл./фон: {common.fmt_dur(scr['off_m'])}  •  сон: {common.fmt_dur(scr['sleep_m'])}")
+            self.l_today.set_text(f"Сегодня: экран включён {common.fmt_dur(scr['td_on_m'])}  •  экран выключен {common.fmt_dur(scr['td_off_m'])}")
+            if self.tm_scr: self.tm_scr.set_label(f"Экран сегодня: {common.fmt_dur(scr['td_on_m'])}")
+        else:
+            self.l_son.set_text("Сбор…")
+            self.l_son_s.set_text("учёт экрана начался с v2.2.0")
+            self.l_soff.set_text("—")
+            self.l_soff_s.set_text("появится через пару минут")
+            self.l_today.set_text("Первые минуты после обновления: собираю активность экрана…")
+
+        ptxt = "за 24 ч" if self.rk == "24h" else "за 10 дн"
+        st = (f"Оценка расхода от АКБ {ptxt} (~{tw:.2f} Вт·ч)" if md else f"Работа от сети {ptxt} — показана доля активности CPU/IO") if apps else f"Собираю данные {ptxt}…"
+        self.l_src.set_text(st); self.l_asub.set_text(st)
+        self._fill_apps(self.ov_apps, apps[:5], md); self._fill_apps(self.full_apps, apps, md)
+
+        if wk["cur"] is not None and wk["prev"] is not None:
+            diff = wk["cur"] - wk["prev"]
+            self.l_week.set_text(f"Эта неделя от АКБ: {wk['cur']:.1f} Вт vs прошлая {wk['prev']:.1f} Вт ({'+' if diff>=0 else ''}{diff:.1f} Вт)")
+        elif wk["cur"] is not None:
+            self.l_week.set_text(f"Средний расход на этой неделе от АКБ: {wk['cur']:.1f} Вт")
+        else:
+            self.l_week.set_text("Сравнение недель появится после работы от АКБ")
+
+        self._clr(self.sess_box)
+        lines = [(f"{datetime.fromtimestamp(s['t0']).strftime('%d.%m %H:%M')} • {s['p0']:.0f}% → {s['p1']:.0f}%",
+                  f"{common.fmt_dur(s['dur'])} • {s['avg_w']:.1f} Вт • топ: {s['top']}") for s in sess]
+        for sl in slp:
+            lines.append((f"Сон {datetime.fromtimestamp(sl['t0']).strftime('%d.%m %H:%M')} ({common.fmt_dur(sl['dur'])})",
+                          f"−{sl['dr']:.1f}% ({sl['dph']:.1f}%/ч)"))
+        if not lines: lines.append(("Сессий пока нет", "появятся после работы от АКБ / сна"))
+        for i, (k, v) in enumerate(lines): self.sess_box.pack_start(self._kv(k, v, i == len(lines)-1), False, False, 0)
+        self.sess_box.show_all()
         return False
 
-    def _populate_apps_list(self, container: Gtk.Box, items: list[dict[str, Any]], mode_dis: bool) -> None:
-        self._clear_box(container)
+    def _fill_apps(self, box: Gtk.Box, items: list[dict[str, Any]], md: bool) -> None:
+        self._clr(box)
         if not items:
-            empty = Gtk.Label(label="Данных по процессам пока мало. Нажми ↻ через пару секунд или подожди срабатывания таймера.")
-            empty.set_xalign(0.0)
-            empty.set_line_wrap(True)
-            empty.get_style_context().add_class("muted")
-            container.pack_start(empty, False, False, 4)
-            container.show_all()
-            return
-
-        max_share = max([x["share_pct"] for x in items], default=1.0)
-        for item in items:
-            btn = Gtk.Button()
-            btn.get_style_context().add_class("ios-app-btn")
-            btn.connect("clicked", lambda _w, it=item, md=mode_dis: self._show_app_dialog(it, md))
-
-            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-            row.pack_start(AppBadgeWidget(item["app_name"], item["icon_name"], 36), False, False, 0)
-
-            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-            top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            ln = Gtk.Label(label=item["app_name"])
-            ln.set_xalign(0.0)
-            ln.set_ellipsize(Pango.EllipsizeMode.END)
-            top.pack_start(ln, True, True, 0)
-
-            if self.app_metric == "pct":
-                right_txt = f"{item['share_pct']:.1f}%"
+            lb = Gtk.Label(label="Данных по процессам пока мало. Нажми ↻ или подожди 1 минуту."); lb.set_xalign(0); lb.get_style_context().add_class("muted")
+            box.pack_start(lb, False, False, 4); box.show_all(); return
+        key_s = "act_m" if self.metric == "time" else "sh"
+        mx = max([x[key_s] for x in items], default=1.0)
+        for it in items:
+            btn = Gtk.Button(); btn.get_style_context().add_class("ios-app")
+            btn.connect("clicked", lambda _w, x=it, m=md: self._app_dlg(x, m))
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=11)
+            row.pack_start(Badge(it["name"], it["icon"], 34), False, False, 0)
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+            top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            ln = Gtk.Label(label=it["name"]); ln.set_xalign(0); ln.set_ellipsize(Pango.EllipsizeMode.END)
+            if self.metric == "pct":
+                rt = f"{it['sh']:.1f}%"; cls = "vg" if md else "vb"
+            elif self.metric == "time":
+                rt = f"акт. {common.fmt_dur(it['act_m'])}" if it["act_m"] >= 1 else "< 1 мин"; cls = "vb"
             else:
-                if mode_dis and item["est_wh"] > 0.005:
-                    right_txt = f"{item['est_wh']:.2f} Вт·ч • CPU {common.format_cpu_time(item['cpu_sec'])}"
-                else:
-                    right_txt = f"CPU {common.format_cpu_time(item['cpu_sec'])} • {item['io_mb']:.0f} МБ I/O"
-            lr = Gtk.Label(label=right_txt)
-            lr.get_style_context().add_class("val-green" if (mode_dis and self.app_metric == "pct") else "muted")
-            top.pack_end(lr, False, False, 0)
+                rt = f"{it['wh']:.2f} Вт·ч" if (md and it["wh"] > 0.005) else f"CPU {common.fmt_cpu(it['cpu'])}"; cls = "muted"
+            lr = Gtk.Label(label=rt); lr.get_style_context().add_class(cls)
+            top.pack_start(ln, True, True, 0); top.pack_end(lr, False, False, 0)
             col.pack_start(top, False, False, 0)
+            bar_c = "blue" if self.metric == "time" else ("orange" if it["sh"] >= 35 else ("green" if md else "blue"))
+            col.pack_start(Bar(self, it[key_s]/max(1.0, mx), bar_c), False, False, 0)
+            sub_t = ("Время включённого экрана и оценка подсветки" if it["name"] == "Экран (подсветка)" else
+                     ("Активное время дискретки NVIDIA" if it["name"] == "NVIDIA dGPU (активна)" else
+                      f"Акт. ~{common.fmt_dur(it['act_m'])}  •  CPU: {common.fmt_cpu(it['cpu'])}  •  ОЗУ: ~{it['rss']:.0f} МБ"))
+            ls = Gtk.Label(label=sub_t); ls.set_xalign(0); ls.get_style_context().add_class("muted")
+            col.pack_start(ls, False, False, 0); row.pack_start(col, True, True, 0); btn.add(row)
+            box.pack_start(btn, False, False, 0)
+        box.show_all()
 
-            ratio = item["share_pct"] / max(1.0, max_share)
-            color_key = "orange" if item["share_pct"] >= 35 else ("green" if mode_dis else "blue")
-            col.pack_start(RoundedBarWidget(self, ratio, color_key), False, False, 0)
+    def _app_dlg(self, it: dict[str, Any], md: bool) -> None:
+        d = Gtk.Dialog(title=it["name"], transient_for=self, flags=0); d.add_button("Закрыть", Gtk.ResponseType.CLOSE); d.set_default_size(370, -1)
+        cd = self._card(4); cd.set_margin_start(14); cd.set_margin_end(14); cd.set_margin_top(12); cd.set_margin_bottom(10)
+        rs = [("Доля", f"{it['sh']:.1f}%"), ("Время с активным экраном", f"~{common.fmt_dur(it['act_m'])}"),
+              ("Энергия", f"{it['wh']:.3f} Вт·ч" if md else "От сети"),
+              ("CPU время", common.fmt_cpu(it["cpu"])), ("Диск I/O", f"{it['io']:.1f} МБ"),
+              ("ОЗУ (RSS)", f"{it['rss']:.0f} МБ"), ("Процессов", str(it["pids"])),
+              ("Последняя запись", datetime.fromtimestamp(it["ts"]).strftime("%d.%m %H:%M") if it["ts"] else "—")]
+        for i, (k, v) in enumerate(rs): cd.pack_start(self._kv(k, v, i == len(rs)-1), False, False, 0)
+        if it["name"] not in common.PROTECTED and it["pids"] > 0:
+            kb = Gtk.Button(label="Завершить процесс (SIGTERM)"); kb.get_style_context().add_class("ios-kill"); kb.set_margin_top(8)
+            kb.connect("clicked", lambda _w: self._confirm_kill(it["name"], d)); cd.pack_start(kb, False, False, 0)
+        d.get_content_area().add(cd); d.show_all(); d.run(); d.destroy()
 
-            sub = Gtk.Label(
-                label=f"CPU: {common.format_cpu_time(item['cpu_sec'])}   •   I/O: {item['io_mb']:.1f} МБ   •   ОЗУ: ~{item['avg_rss']:.0f} МБ"
-            )
-            sub.set_xalign(0.0)
-            sub.get_style_context().add_class("muted")
-            col.pack_start(sub, False, False, 0)
+    def _confirm_kill(self, name: str, parent: Gtk.Dialog) -> None:
+        q = Gtk.MessageDialog(transient_for=parent, flags=0, message_type=Gtk.MessageType.WARNING, buttons=Gtk.ButtonsType.YES_NO, text=f"Завершить «{name}»?")
+        q.format_secondary_text("Будет отправлен SIGTERM только твоим процессам. Несохранённые данные могут потеряться.")
+        resp = q.run(); q.destroy()
+        if resp == Gtk.ResponseType.YES:
+            ok, sk = common.kill_app(name)
+            m = Gtk.MessageDialog(transient_for=parent, flags=0, message_type=Gtk.MessageType.INFO, buttons=Gtk.ButtonsType.OK, text=f"Отправлен SIGTERM: {ok} проц. (пропущено: {sk})")
+            m.run(); m.destroy(); parent.destroy(); self._manual_ref()
 
-            row.pack_start(col, True, True, 0)
-            btn.add(row)
-            container.pack_start(btn, False, False, 0)
-        container.show_all()
-
-    def _show_app_dialog(self, item: dict[str, Any], mode_dis: bool) -> None:
-        dlg = Gtk.Dialog(title=item["app_name"], transient_for=self, flags=0)
-        dlg.add_button("Закрыть", Gtk.ResponseType.CLOSE)
-        dlg.set_default_size(380, -1)
-        area = dlg.get_content_area()
-        card = self._make_card(4)
-        card.set_margin_start(14)
-        card.set_margin_end(14)
-        card.set_margin_top(14)
-        card.set_margin_bottom(10)
-
-        rows = [
-            ("Доля в периоде", f"{item['share_pct']:.1f}%"),
-            ("Оценка энергии", f"{item['est_wh']:.3f} Вт·ч" if mode_dis else "Сеть (не от АКБ)"),
-            ("Процессорное время", common.format_cpu_time(item["cpu_sec"])),
-            ("Чтение/запись диска", f"{item['io_mb']:.1f} МБ"),
-            ("Среднее ОЗУ (RSS)", f"{item['avg_rss']:.0f} МБ"),
-            ("Макс. процессов", str(item["max_pids"])),
-            ("Последняя активность", datetime.fromtimestamp(item["last_ts"]).strftime("%d.%m %H:%M") if item["last_ts"] else "—"),
-        ]
-        for idx, (k, v) in enumerate(rows):
-            card.pack_start(self._kv_row(k, v, idx == len(rows) - 1), False, False, 0)
-        area.add(card)
-        dlg.show_all()
-        dlg.run()
-        dlg.destroy()
-
-    def _export_report(self) -> None:
-        dl_dir = Path.home() / "Downloads"
-        dl_dir.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        json_path = dl_dir / f"battwatch_report_{stamp}.json"
-        csv_path = dl_dir / f"battwatch_samples_{stamp}.csv"
-
-        conn = common.connect_db()
-        try:
-            samples = [dict(r) for r in conn.execute("SELECT * FROM bw_samples ORDER BY ts DESC LIMIT 2000").fetchall()]
-            apps = [dict(r) for r in conn.execute("SELECT * FROM bw_app_usage ORDER BY ts DESC LIMIT 1000").fetchall()]
-        finally:
-            conn.close()
-
-        payload = {
-            "app": f"{common.APP_NAME} {common.APP_VERSION}",
-            "laptop": self.laptop_model,
-            "exported_at": datetime.now().isoformat(),
-            "battery": self.last_bat,
-            "sensors": self.last_sensors,
-            "samples_count": len(samples),
-            "app_rows_count": len(apps),
-        }
-        json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        if samples:
-            with csv_path.open("w", newline="", encoding="utf-8") as fh:
-                writer = csv.DictWriter(fh, fieldnames=list(samples[0].keys()))
-                writer.writeheader()
-                writer.writerows(samples)
-
-        dlg = Gtk.MessageDialog(
-            transient_for=self,
-            flags=0,
-            message_type=Gtk.MessageType.INFO,
-            buttons=Gtk.ButtonsType.OK,
-            text="Отчёт сохранён",
-        )
-        dlg.format_secondary_text(f"JSON: {json_path}\nCSV: {csv_path}")
-        dlg.run()
-        dlg.destroy()
-
+    def _export(self) -> None:
+        dl = Path.home() / "Downloads"; dl.mkdir(parents=True, exist_ok=True)
+        st = datetime.now().strftime("%Y%m%d_%H%M%S")
+        jp, cp = dl / f"battwatch_{st}.json", dl / f"battwatch_{st}.csv"
+        con = common.connect_db()
+        try: sm = [dict(r) for r in con.execute("SELECT * FROM bw_samples ORDER BY ts DESC LIMIT 2000").fetchall()]
+        finally: con.close()
+        jp.write_text(json.dumps({"app": f"{common.APP_NAME} {common.APP_VERSION}", "laptop": self.model,
+                                  "battery": self.last_bat, "estimates": {k: str(v) for k, v in self.last_est.items()},
+                                  "sensors": self.last_sns}, ensure_ascii=False, indent=2), encoding="utf-8")
+        if sm:
+            with cp.open("w", newline="", encoding="utf-8") as fh:
+                w = csv.DictWriter(fh, fieldnames=list(sm[0].keys())); w.writeheader(); w.writerows(sm)
+        m = Gtk.MessageDialog(transient_for=self, flags=0, message_type=Gtk.MessageType.INFO, buttons=Gtk.ButtonsType.OK, text="Отчёт сохранён")
+        m.format_secondary_text(f"{jp}\n{cp}"); m.run(); m.destroy()
 
 def main() -> None:
-    GLib.set_prgname("battwatch")
-    GLib.set_application_name(common.APP_NAME)
-    win = BattWatchApp()
-    win.show_all()
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        print("Нет DISPLAY/WAYLAND_DISPLAY — запускай BattWatch из графической сессии.", file=sys.stderr); sys.exit(1)
+    common.ensure_dir()
+    lock_fh = open(common.LOCK_PATH, "a+")
+    try: fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        try:
+            pid = int(common.PID_PATH.read_text().strip())
+            os.kill(pid, signal.SIGUSR1)
+        except Exception: pass
+        print("BattWatch уже запущен — поднимаю окно."); return
+    common.PID_PATH.write_text(str(os.getpid()), encoding="utf-8")
+    GLib.set_prgname("battwatch"); GLib.set_application_name(common.APP_NAME)
+    _win = BattWatch(start_tray="--tray" in sys.argv)
     Gtk.main()
 
-
-if __name__ == "__main__":
-    main()
+if __name__ == "__main__": main()
